@@ -1,3 +1,65 @@
 # Homebrew tap for Dew
 
 Casks for [Dew](https://dewbrowser.com), the Mac browser.
+
+```sh
+brew install computer-agent-labs/tap/dew
+```
+
+Or Dew Nightly, a new build every few hours with the newest changes first:
+
+```sh
+brew install computer-agent-labs/tap/dew@nightly
+```
+
+Dew needs macOS 15 or later on Apple silicon.
+
+## Updates
+
+Dew updates itself after you install it: it downloads each new version in the background and installs it when you
+restart Dew. So `brew upgrade` leaves it alone, as with any app that updates itself. To have Homebrew move it anyway:
+
+```sh
+brew upgrade --cask --greedy dew
+```
+
+When Dew has already updated itself, Homebrew sees the newer app and downloads nothing.
+
+## Nightly
+
+`dew@nightly` installs the newest nightly build and turns on Nightly updates (Settings > General), so Dew keeps
+updating to each new one. Turn them off there and Dew moves to stable releases once stable passes the build you
+have; reinstalling or upgrading `dew@nightly` won't turn them back on.
+
+The two casks can't be installed together. To switch from stable to Nightly:
+
+```sh
+brew uninstall dew && brew install computer-agent-labs/tap/dew@nightly
+```
+
+From Nightly to stable the same way, as long as stable has caught up with the Nightly build that last opened your
+data: an older Dew can't safely open data a newer one wrote, so `dew` refuses to install until then and says how to
+go back to Nightly. Installing `dew` turns Nightly updates off.
+
+`brew uninstall dew` removes the app and keeps your data. `brew uninstall --zap dew` also deletes Dew's data,
+settings and caches. It leaves the Keychain alone (Dew's saved passwords and sign-ins stay there), and the `dew` command
+and the agent setup that `dew connect` adds to your coding tools.
+
+## How the casks stay current
+
+Each cask points at one release's zip, and Dew deletes old zips some time after they leave its update feeds (beta
+builds 14 days after a newer one, stable releases 90 days). So every hour a GitHub Action
+(`.github/workflows/bump-dew.yml`) runs `bin/bump-dew`: for each cask it reads the feed the cask's `livecheck` names
+(stable for `dew`, beta for `dew@nightly`), checks the feed's signature and then the new zip's with Dew's update key
+(the same checks Dew makes before it installs an update), and commits the new version and SHA-256. It never moves a
+cask back to an older release, and it stops with an error, changing nothing, for a release the cask can't describe: a
+zip at another address, or a newer minimum macOS than the cask's.
+
+```sh
+bin/bump-dew --dry-run                    # what it would change; needs OpenSSL 3 (brew install openssl@3)
+python3 -m unittest discover tests        # its checks, against feeds signed with a throwaway key
+```
+
+`tests/install-check.zsh` installs, upgrades, opens, uninstalls and zaps `dew` for real; `tests/switch-check.zsh`
+checks Dew updating itself under Homebrew and switching between the casks. They replace Dew in /Applications and delete
+its data, so run them only on a throwaway Mac.

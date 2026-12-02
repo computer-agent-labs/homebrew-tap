@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Moves each Dew cask to the newest build on the update feed it follows.
+
+Dew publishes each release as a notarized zip and lists it in a Sparkle feed: stable releases in the stable feed
+(Casks/dew.rb), every build of the 3-hour train in the beta feed (Casks/dew@nightly.rb). Each cask follows the feed its
+`livecheck` names. Zips that leave a feed are deleted later (stable after 90 days, beta after 14), so a cask must
+follow its feed or its download eventually stops working. For each cask this script:
+
+1. reads the feed and checks the feed's own EdDSA signature (the `<!-- sparkle-signatures: -->` comment at its end)
+   with Dew's update key, the key every Dew checks updates with;
+2. takes the newest item in the signed part of the feed (the highest build number) and refuses one the cask can't
+   describe: another download address, or a newer minimum macOS than the cask's `depends_on macos:`;
+3. downloads that item's zip, checks its length and its EdDSA signature (`sparkle:edSignature`), and computes its
+   SHA-256;
+4. writes the new `version` and `sha256` into the cask, unless `--dry-run`.
+
+It never moves a cask to an older build, and a cask it refuses doesn't stop the others. Needs Python 3.9+ and
+OpenSSL 3 (for Ed25519); macOS's own `openssl` is LibreSSL, so on a Mac use Homebrew's (`brew install openssl@3`) or
+point `OPENSSL` at one.
+
+    bin/bump-dew --dry-run         # what it would do, the casks untouched
+    bin/bump-dew                   # update every cask in Casks/
+    bin/bump-dew Casks/dew.rb      # just this one
+"""
+import argparse
+import base64
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import xml.etree.ElementTree as ET
+
+# The only feeds a cask may follow.
+FEED_PREFIX = "https://updates.dewbrowser.com/"
+# Dew's update key (`SUPublicEDKey` in Dew.app's Info.plist): an Ed25519 public key, base64.
+PUBLIC_ED_KEY = "BKLYdqbT2+pkxS/y0BpgTDq4SES3wuwA+DqSfsbmKo4="
+# The zip a version names; the cask's url line builds the same address from `version.csv`.
+ZIP_URL = "https://updates.dewbrowser.com/releases/Dew-{short}-{build}.zip"
+SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+# `depends_on macos: :name` (that macOS or newer) to its major version.
+MACOS = {"big_sur": 11, "monterey": 12, "ventura": 13, "sonoma": 14, "sequoia": 15, "tahoe": 26}
+CASKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Casks")
+USER_AGENT = "dew-homebrew-tap-bump"
+
+
+class Refused(Exception):
+    pass
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+def openssl():
+    """An OpenSSL 3 binary, which can verify Ed25519 over a whole file."""
+    candidates = [os.environ.get("OPENSSL"), shutil.which("openssl"),
+                  "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl"]
+    for c in candidates:
+        if not c or not os.path.exists(c):
+            continue
+        out = subprocess.run([c, "version"], capture_output=True, text=True).stdout
+        if re.match(r"OpenSSL [3-9]\.", out):
+            return c
+    raise Refused("needs OpenSSL 3 for Ed25519 (macOS's openssl is LibreSSL): brew install openssl@3, or set OPENSSL")
+
+
+def fetch(url, dest=None, attempts=3):
+    """The body of `url` (bytes), or, with `dest`, streams it there and returns (length, sha256)."""
+    for attempt in range(1, attempts + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                if dest is None:
+                    return r.read()
+                digest, length = hashlib.sha256(), 0
+                with open(dest, "wb") as f:
+                    while True:
+                        chunk = r.read(1 << 20)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        digest.update(chunk)
+                        length += len(chunk)
+                return length, digest.hexdigest()
+        except Exception as e:  # network errors, 5xx: try again, then give up
+            if attempt == attempts:
+                raise Refused(f"couldn't download {url}: {e}")
+            log(f"download failed ({e}), trying again")
+            time.sleep(5 * attempt)
+
+
+def verify_ed25519(ssl, data_path, signature_b64, workdir):
+    """Whether `signature_b64` signs the file at `data_path` with Dew's update key."""
+    der = bytes.fromhex("302a300506032b6570032100") + base64.b64decode(PUBLIC_ED_KEY)  # SubjectPublicKeyInfo, Ed25519
+    key, sig = os.path.join(workdir, "key.der"), os.path.join(workdir, "sig")
+    with open(key, "wb") as f:
+        f.write(der)
+    try:
+        signature = base64.b64decode(signature_b64, validate=True)
+    except ValueError:
+        return False
+    with open(sig, "wb") as f:
+        f.write(signature)
+    r = subprocess.run([ssl, "pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", key, "-rawin",
+                        "-in", data_path, "-sigfile", sig], capture_output=True, text=True)
+    return r.returncode == 0
+
+
+def signed_feed(ssl, feed, workdir):
+    """The part of the feed its signature covers, once it checks out."""
+    start = feed.rfind(b"<!-- sparkle-signatures:")
+    if start < 0:
+        raise Refused("the feed isn't signed (no sparkle-signatures comment)")
+    comment = feed[start:].decode("utf-8", "replace")
+    sig = re.search(r"edSignature:\s*(\S+)", comment)
+    length = re.search(r"length:\s*(\d+)", comment)
+    if not sig or not length:
+        raise Refused("the feed's signature comment has no edSignature or length")
+    body = feed[:start]
+    if len(body) != int(length.group(1)):
+        raise Refused(f"the feed's signed part is {len(body)} bytes, its signature says {length.group(1)}")
+    path = os.path.join(workdir, "feed")
+    with open(path, "wb") as f:
+        f.write(body)
+    if not verify_ed25519(ssl, path, sig.group(1), workdir):
+        raise Refused("the feed's signature doesn't verify with Dew's update key")
+    return body
+
+
+def newest_item(body):
+    root = ET.fromstring(body)
+    items = []
+    for item in root.iter("item"):
+        if item.find(f"{SPARKLE}channel") is not None:  # Dew's apps skip channel items; so does the cask
+            continue
+        enc = item.find("enclosure")
+        build = (item.findtext(f"{SPARKLE}version") or "").strip()
+        short = (item.findtext(f"{SPARKLE}shortVersionString") or "").strip()
+        if enc is None or not re.fullmatch(r"\d+", build) or not re.fullmatch(r"\d+(\.\d+)*", short):
+            continue
+        items.append({
+            "build": int(build), "short": short, "url": enc.get("url", ""),
+            "length": int(enc.get("length", "0") or 0), "signature": enc.get(f"{SPARKLE}edSignature", ""),
+            "min_os": (item.findtext(f"{SPARKLE}minimumSystemVersion") or "").strip(),
+        })
+    if not items:
+        raise Refused("the feed lists no release")
+    return max(items, key=lambda i: i["build"])
+
+
+def read_cask(path):
+    with open(path) as f:
+        text = f.read()
+    version = re.search(r'^\s*version "(\d+(?:\.\d+)*),(\d+)"$', text, re.M)
+    if not version or not re.search(r'^\s*sha256 "[0-9a-f]{64}"$', text, re.M):
+        raise Refused(f"{path} has no `version \"short,build\"` and `sha256` lines to update")
+    macos = re.search(r'depends_on macos: (?:">= )?:(\w+)"?$', text, re.M)
+    if not macos or macos.group(1) not in MACOS:
+        raise Refused(f"{path}'s `depends_on macos:` isn't one this script knows")
+    feed = re.search(r'^\s*livecheck do\n\s*url "([^"]+)"$', text, re.M)
+    if not feed or not feed.group(1).startswith(FEED_PREFIX):
+        raise Refused(f"{path}'s livecheck url isn't one of Dew's feeds ({FEED_PREFIX}...)")
+    return text, version.group(1), int(version.group(2)), MACOS[macos.group(1)], feed.group(1)
+
+
+def os_major(v):
+    return int(v.split(".")[0]) if re.match(r"\d+", v) else 0
+
+
+def bump(ssl, path, dry_run):
+    """Moves one cask to its feed's newest build. Returns its new version, or None when it stays."""
+    name = os.path.basename(path)
+    text, cask_short, cask_build, cask_os, feed = read_cask(path)
+    log(f"{name}: {cask_short},{cask_build}, following {feed}")
+    with tempfile.TemporaryDirectory() as work:
+        item = newest_item(signed_feed(ssl, fetch(feed), work))
+        version = f"{item['short']},{item['build']}"
+        log(f"{name}: the feed's newest is {version} (signed feed checked)")
+        if item["build"] < cask_build:
+            log(f"{name}: the feed's newest build is older than the cask's; leaving it at {cask_short},{cask_build}")
+            return None
+        if item["build"] == cask_build:
+            log(f"{name}: up to date")
+            return None
+        expected = ZIP_URL.format(short=item["short"], build=item["build"])
+        if item["url"] != expected:
+            raise Refused(f"the feed's zip is {item['url']}, not {expected}: update the cask's url and ZIP_URL")
+        if os_major(item["min_os"]) > cask_os:
+            raise Refused(f"{version} needs macOS {item['min_os']}: update the cask's depends_on macos: and MACOS")
+        zip_path = os.path.join(work, "Dew.zip")
+        log(f"{name}: downloading {item['url']}")
+        length, sha256 = fetch(item["url"], zip_path)
+        if item["length"] and length != item["length"]:
+            raise Refused(f"the zip is {length} bytes, the feed says {item['length']}")
+        if not verify_ed25519(ssl, zip_path, item["signature"], work):
+            raise Refused("the zip's signature doesn't verify with Dew's update key")
+        log(f"{name}: zip is {length} bytes, signature checked, sha256 {sha256}")
+    new = re.sub(r'^(\s*version ")[^"]*(")$', rf"\g<1>{version}\g<2>", text, count=1, flags=re.M)
+    new = re.sub(r'^(\s*sha256 ")[0-9a-f]{64}(")$', rf"\g<1>{sha256}\g<2>", new, count=1, flags=re.M)
+    if dry_run:
+        log(f"{name}: dry run, would move it from {cask_short},{cask_build} to {version}")
+        return None
+    with open(path, "w") as f:
+        f.write(new)
+    log(f"{name}: moved to {version}")
+    return version
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--dry-run", action="store_true", help="download and check, but leave the casks as they are")
+    ap.add_argument("casks", nargs="*", help="cask files (default: every cask in Casks/)")
+    args = ap.parse_args()
+
+    paths = args.casks or sorted(os.path.join(CASKS, f) for f in os.listdir(CASKS) if f.endswith(".rb"))
+    ssl = openssl()
+    moved, refused = [], []
+    for path in paths:
+        token = os.path.basename(path)[:-3]
+        try:
+            version = bump(ssl, path, args.dry_run)
+            if version:
+                moved.append(f"{token} {version}")
+        except Refused as e:
+            log(f"{token}: refused: {e}")
+            refused.append(token)
+    output(moved)
+    if refused:
+        raise Refused(f"left as they were: {', '.join(refused)}")
+    return 0
+
+
+def output(moved):
+    """For the workflow: whether any cask changed, and a commit message naming the new versions."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a") as f:
+            f.write(f"updated={'true' if moved else 'false'}\nmessage={', '.join(moved)}\n")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Refused as e:
+        log(f"refused: {e}")
+        sys.exit(1)

@@ -1,0 +1,42 @@
+# Keeps Casks/dew.rb on Dew's newest stable release and Casks/dew@nightly.rb on its newest nightly build. Dew deletes
+# old zips some time after they leave its feeds (beta ones after 14 days), so a cask left behind stops installing.
+# bin/bump-dew checks each feed's and zip's signatures with Dew's update key before it writes anything; this job
+# commits what it wrote, even when another cask was refused (the job still fails then, so someone hears of it).
+name: Bump Dew
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bump-dew
+  cancel-in-progress: false
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the bump script
+        run: python3 -m unittest discover tests
+
+      - name: Read Dew's feeds and update the casks
+        id: bump
+        run: bin/bump-dew
+
+      - name: Commit the new versions
+        if: ${{ !cancelled() && steps.bump.outputs.updated == 'true' }}
+        env:
+          MESSAGE: ${{ steps.bump.outputs.message }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Casks
+          git commit -m "${MESSAGE}"
+          git push origin HEAD:main

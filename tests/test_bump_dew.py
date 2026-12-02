@@ -1,0 +1,209 @@
+"""bin/bump-dew against feeds and zips signed with a throwaway key: it moves the cask only for a release whose feed and
+zip both verify, and refuses anything else.
+
+    python3 -m unittest discover tests      # needs OpenSSL 3 (see bin/bump-dew)
+"""
+import base64
+import importlib.machinery
+import importlib.util
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+loader = importlib.machinery.SourceFileLoader("bump_dew", os.path.join(HERE, "..", "bin", "bump-dew"))
+spec = importlib.util.spec_from_loader("bump_dew", loader)
+bump = importlib.util.module_from_spec(spec)
+loader.exec_module(bump)
+
+CASKS = {}
+for token in ("dew", "dew@nightly"):
+    with open(os.path.join(HERE, "..", "Casks", f"{token}.rb")) as f:
+        CASKS[token] = f.read()
+STABLE = "https://updates.dewbrowser.com/stable/appcast.xml"
+BETA = "https://updates.dewbrowser.com/beta/appcast.xml"
+
+
+class BumpTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ssl = bump.openssl()
+        cls.keydir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.keydir)
+        cls.key = os.path.join(cls.keydir, "key.pem")
+        subprocess.run([cls.ssl, "genpkey", "-algorithm", "ed25519", "-out", cls.key], check=True)
+        der = subprocess.run([cls.ssl, "pkey", "-in", cls.key, "-pubout", "-outform", "DER"],
+                             check=True, capture_output=True).stdout
+        cls.public = base64.b64encode(der[-32:]).decode()
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.cask = os.path.join(self.dir, "dew.rb")
+        self.nightly = os.path.join(self.dir, "dew@nightly.rb")
+        self.set_cask("0.0.10", 10)
+        self.set_cask("0.0.10", 10, self.nightly)
+        self.served = {}
+        self.patches = {"PUBLIC_ED_KEY": self.public, "fetch": self.fake_fetch}
+        self.saved = {k: getattr(bump, k) for k in self.patches}
+        for k, v in self.patches.items():
+            setattr(bump, k, v)
+
+    def tearDown(self):
+        for k, v in self.saved.items():
+            setattr(bump, k, v)
+
+    # Helpers
+
+    def read_cask(self, path=None):
+        with open(path or self.cask) as f:
+            return f.read()
+
+    def set_cask(self, short, build, path=None):
+        path = path or self.cask
+        text = CASKS[os.path.basename(path)[:-3]]
+        text = bump.re.sub(r'^(\s*version ")[^"]*(")$', rf"\g<1>{short},{build}\g<2>", text, count=1, flags=bump.re.M)
+        text = bump.re.sub(r'^(\s*sha256 ")[0-9a-f]{64}(")$', rf"\g<1>{'0' * 64}\g<2>", text, count=1, flags=bump.re.M)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def sign(self, data):
+        path = os.path.join(self.dir, "tosign")
+        with open(path, "wb") as f:
+            f.write(data)
+        sig = subprocess.run([self.ssl, "pkeyutl", "-sign", "-inkey", self.key, "-rawin", "-in", path],
+                             check=True, capture_output=True).stdout
+        return base64.b64encode(sig).decode()
+
+    def release(self, short, build, *, zip_bytes=None, min_os="15.0", url=None, sign_zip=True, length=None):
+        zip_bytes = zip_bytes if zip_bytes is not None else f"zip {short} {build}".encode()
+        url = url or bump.ZIP_URL.format(short=short, build=build)
+        self.served[url] = zip_bytes
+        sig = self.sign(zip_bytes) if sign_zip else self.sign(b"something else")
+        return (f'<item><title>{short}</title><sparkle:version>{build}</sparkle:version>'
+                f'<sparkle:shortVersionString>{short}</sparkle:shortVersionString>'
+                f'<sparkle:minimumSystemVersion>{min_os}</sparkle:minimumSystemVersion>'
+                f'<enclosure url="{url}" length="{length if length is not None else len(zip_bytes)}" '
+                f'type="application/octet-stream" sparkle:edSignature="{sig}"/></item>')
+
+    def serve_feed(self, items, *, tamper=False, feed=STABLE):
+        body = ('<?xml version="1.0" encoding="utf-8"?>\n<rss version="2.0" '
+                'xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><title>Dew</title>'
+                + "".join(items) + "</channel></rss>\n").encode()
+        sig = self.sign(body)
+        if tamper:
+            body = body.replace(b"<title>Dew</title>", b"<title>Wed</title>")
+        self.served[feed] = body + f"<!-- sparkle-signatures:\nedSignature: {sig}\nlength: {len(body)}\n-->\n".encode()
+
+    def fake_fetch(self, url, dest=None, attempts=3):
+        if url not in self.served:
+            raise bump.Refused(f"couldn't download {url}: 403")
+        data = self.served[url]
+        if dest is None:
+            return data
+        with open(dest, "wb") as f:
+            f.write(data)
+        return len(data), bump.hashlib.sha256(data).hexdigest()
+
+    def run_bump(self, *extra):
+        argv = bump.sys.argv
+        bump.sys.argv = ["bump-dew", self.cask, *extra]
+        try:
+            return bump.main()
+        finally:
+            bump.sys.argv = argv
+
+    def cask_version(self, path=None):
+        _, short, build, _, _ = bump.read_cask(path or self.cask)
+        return f"{short},{build}"
+
+    # Tests
+
+    def test_moves_to_the_newest_signed_release(self):
+        self.serve_feed([self.release("0.0.11", 11), self.release("0.0.12", 12)])
+        self.run_bump()
+        self.assertEqual(self.cask_version(), "0.0.12,12")
+        sha = bump.hashlib.sha256(self.served[bump.ZIP_URL.format(short="0.0.12", build=12)]).hexdigest()
+        self.assertIn(f'sha256 "{sha}"', self.read_cask())
+
+    def test_dry_run_leaves_the_cask(self):
+        self.serve_feed([self.release("0.0.12", 12)])
+        before = self.read_cask()
+        self.run_bump("--dry-run")
+        self.assertEqual(self.read_cask(), before)
+
+    def test_never_goes_back(self):
+        self.set_cask("0.0.20", 20)
+        self.serve_feed([self.release("0.0.12", 12)])
+        self.run_bump()
+        self.assertEqual(self.cask_version(), "0.0.20,20")
+
+    def test_skips_channel_items(self):
+        item = self.release("0.0.13", 13).replace("<title>", "<sparkle:channel>beta</sparkle:channel><title>")
+        self.serve_feed([self.release("0.0.12", 12), item])
+        self.run_bump()
+        self.assertEqual(self.cask_version(), "0.0.12,12")
+
+    def test_each_cask_follows_its_own_feed(self):
+        self.serve_feed([self.release("0.0.12", 12)])
+        self.serve_feed([self.release("0.0.14", 14)], feed=BETA)
+        out = os.path.join(self.dir, "github-output")
+        os.environ["GITHUB_OUTPUT"] = out
+        self.addCleanup(os.environ.pop, "GITHUB_OUTPUT")
+        self.run_bump(self.nightly)
+        self.assertEqual(self.cask_version(), "0.0.12,12")
+        self.assertEqual(self.cask_version(self.nightly), "0.0.14,14")
+        with open(out) as f:
+            self.assertIn("message=dew 0.0.12,12, dew@nightly 0.0.14,14\n", f.read())
+
+    def test_a_refused_cask_doesnt_hold_back_the_others(self):
+        self.serve_feed([self.release("0.0.12", 12)], tamper=True)
+        self.serve_feed([self.release("0.0.14", 14)], feed=BETA)
+        with self.assertRaises(bump.Refused) as e:
+            self.run_bump(self.nightly)
+        self.assertIn("dew", str(e.exception))
+        self.assertEqual(self.cask_version(), "0.0.10,10")
+        self.assertEqual(self.cask_version(self.nightly), "0.0.14,14")
+
+    def test_refuses_a_feed_outside_dews(self):
+        text = self.read_cask().replace(STABLE, "https://example.com/appcast.xml")
+        with open(self.cask, "w") as f:
+            f.write(text)
+        with self.assertRaises(bump.Refused) as e:
+            bump.bump(self.ssl, self.cask, False)
+        self.assertIn("isn't one of Dew's feeds", str(e.exception))
+
+    def refused(self, items, tamper=False):
+        self.serve_feed(items, tamper=tamper)
+        before = self.read_cask()
+        with self.assertRaises(bump.Refused) as e:
+            bump.bump(self.ssl, self.cask, False)
+        self.assertEqual(self.read_cask(), before)
+        return str(e.exception)
+
+    def test_refuses_a_feed_whose_signature_fails(self):
+        self.assertIn("feed's signature", self.refused([self.release("0.0.12", 12)], tamper=True))
+
+    def test_refuses_an_unsigned_feed(self):
+        self.served[STABLE] = b"<rss></rss>"
+        with self.assertRaises(bump.Refused):
+            self.run_bump()
+
+    def test_refuses_a_zip_whose_signature_fails(self):
+        self.assertIn("zip's signature", self.refused([self.release("0.0.12", 12, sign_zip=False)]))
+
+    def test_refuses_a_zip_of_another_length(self):
+        self.assertIn("bytes, the feed says", self.refused([self.release("0.0.12", 12, length=3)]))
+
+    def test_refuses_a_newer_minimum_macos(self):
+        self.assertIn("needs macOS 26.0", self.refused([self.release("0.0.12", 12, min_os="26.0")]))
+
+    def test_refuses_another_download_address(self):
+        url = "https://example.com/Dew.zip"
+        self.assertIn("update the cask's url", self.refused([self.release("0.0.12", 12, url=url)]))
+
+
+if __name__ == "__main__":
+    unittest.main()
