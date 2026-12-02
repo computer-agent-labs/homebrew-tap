@@ -6,6 +6,7 @@ name: Bump Dew
 
 on:
   schedule:
+    # 40 past each hour (UTC; GitHub can start a scheduled run some minutes late).
     - cron: "40 * * * *"
   workflow_dispatch:
 
