@@ -52,7 +52,7 @@ and the agent setup that `dew connect` adds to your coding tools.
 
 Each cask points at one release's zip, and Dew deletes old zips some time after they leave its update feeds (beta
 builds 14 days after a newer one, stable releases 90 days). So every hour a GitHub Action
-(`.github/workflows/bump-dew.yml`) runs `bin/bump-dew`: for each cask it reads the feed the cask's `livecheck` names
+(`.github/workflows/bump.yml`, at 40 past) runs `bin/bump-dew`: for each cask it reads the feed the cask's `livecheck` names
 (stable for `dew`, beta for `dew@nightly`), checks the feed's signature and then the new zip's with Dew's update key
 (the same checks Dew makes before it installs an update), and commits the new version, SHA-256 and the feed's
 revision (a newer revision alone too, when the feed changed without its newest build changing). When a build is pulled, its feed falls back to the build before it, and so does the cask, so Homebrew never

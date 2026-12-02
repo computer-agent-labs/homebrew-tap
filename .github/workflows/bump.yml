@@ -6,7 +6,7 @@ name: Bump Dew
 
 on:
   schedule:
-    - cron: "17 * * * *"
+    - cron: "40 * * * *"
   workflow_dispatch:
 
 permissions:
