@@ -1,5 +1,5 @@
 cask "dew@nightly" do
-  # Feed revision 96: the beta feed revision this version came from (bin/bump-dew refuses an older feed)
+  # Feed revision 96: the beta feed revision last read (bin/bump-dew refuses an older feed)
   version "0.0.199,239"
   sha256 "e10d956abd6cf5c7743ee4f6a276bc905e5e8b78bcf2c7f831f4487699be11d3"
 

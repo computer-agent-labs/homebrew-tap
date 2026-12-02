@@ -55,7 +55,7 @@ builds 14 days after a newer one, stable releases 90 days). So every hour a GitH
 (`.github/workflows/bump-dew.yml`) runs `bin/bump-dew`: for each cask it reads the feed the cask's `livecheck` names
 (stable for `dew`, beta for `dew@nightly`), checks the feed's signature and then the new zip's with Dew's update key
 (the same checks Dew makes before it installs an update), and commits the new version, SHA-256 and the feed's
-revision. When a build is pulled, its feed falls back to the build before it, and so does the cask, so Homebrew never
+revision (a newer revision alone too, when the feed changed without its newest build changing). When a build is pulled, its feed falls back to the build before it, and so does the cask, so Homebrew never
 offers a pulled build. It stops with an error, changing nothing in that cask, for a feed of another channel or older
 than the cask's revision (an old feed served again), and for a release the cask can't describe: a zip at another
 address, or a newer minimum macOS than the cask's.

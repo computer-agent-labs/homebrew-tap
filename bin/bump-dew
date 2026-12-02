@@ -211,8 +211,14 @@ def bump(ssl, path, dry_run):
         version = f"{item['short']},{item['build']}"
         log(f"{name}: the feed (revision {revision}, signature checked) offers {version}")
         if item["build"] == cask_build:
-            log(f"{name}: up to date")
-            return None
+            if revision == cask_revision:
+                log(f"{name}: up to date")
+                return None
+            # The feed changed without its newest build changing (a build that came and was pulled between two
+            # runs, say): note the revision anyway, so the feeds in between can't be served again later.
+            log(f"{name}: up to date, at the feed's newer revision {revision}")
+            new = re.sub(r"^(\s*# Feed revision )\d+", rf"\g<1>{revision}", text, count=1, flags=re.M)
+            return write(path, new, f"{version} (feed revision {revision})", dry_run)
         if revision == cask_revision:
             raise Refused(f"revision {revision} offers {version}, but the cask's {cask_short},{cask_build} came from it")
         pulled = item["build"] < cask_build
@@ -235,12 +241,17 @@ def bump(ssl, path, dry_run):
     new = re.sub(r'^(\s*sha256 ")[0-9a-f]{64}(")$', rf"\g<1>{sha256}\g<2>", new, count=1, flags=re.M)
     new = re.sub(r"^(\s*# Feed revision )\d+", rf"\g<1>{revision}", new, count=1, flags=re.M)
     done = f"{version} (back from {cask_short},{cask_build}, pulled)" if pulled else version
+    return write(path, new, done, dry_run)
+
+
+def write(path, text, done, dry_run):
+    name = os.path.basename(path)
     if dry_run:
-        log(f"{name}: dry run, would move it from {cask_short},{cask_build} to {done}")
+        log(f"{name}: dry run, would write {done}")
         return None
     with open(path, "w") as f:
-        f.write(new)
-    log(f"{name}: moved to {done}")
+        f.write(text)
+    log(f"{name}: wrote {done}")
     return done
 
 

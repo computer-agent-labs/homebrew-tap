@@ -1,5 +1,5 @@
 cask "dew" do
-  # Feed revision 26: the stable feed revision this version came from (bin/bump-dew refuses an older feed)
+  # Feed revision 26: the stable feed revision last read (bin/bump-dew refuses an older feed)
   version "0.0.195,235"
   sha256 "6b68e983ca6f2ab509a282c0b7667547290cb814a634940b24ad8a37a5cbefde"
 

@@ -168,9 +168,19 @@ class BumpTests(unittest.TestCase):
     def test_up_to_date_leaves_the_cask_as_it_is(self):
         self.set_cask("0.0.12", 12, revision=7)
         before = self.read_cask()
-        self.serve_feed([self.release("0.0.12", 12)], revision=9)
+        self.serve_feed([self.release("0.0.12", 12)], revision=7)
         self.run_bump()
         self.assertEqual(self.read_cask(), before)
+
+    def test_up_to_date_at_a_newer_revision_records_it(self):
+        # 0.0.13 went out at revision 8 and was pulled at 9 between two runs: revision 8 must not be accepted later.
+        self.set_cask("0.0.12", 12, revision=7)
+        before = self.read_cask()
+        self.serve_feed([self.release("0.0.12", 12)], revision=9)
+        self.assertEqual(bump.bump(self.ssl, self.cask, False), "0.0.12,12 (feed revision 9)")
+        self.assertEqual(self.cask_revision(), 9)
+        self.assertEqual(self.read_cask().replace("revision 9", "revision 7"), before)
+        self.assertIn("older than the cask's 9", self.refused([self.release("0.0.13", 13)], revision=8))
 
     def test_refuses_an_older_feed_served_again(self):
         self.set_cask("0.0.12", 12, revision=7)
