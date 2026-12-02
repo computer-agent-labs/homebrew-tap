@@ -21,10 +21,11 @@ cask "dew" do
   app "Dew.app"
 
   # Refuses a build older than the newest one that had Dew's data (either cask notes the installed app's build when
-  # it's uninstalled, reinstalls and upgrades included): an older Dew can't safely open data a newer one wrote.
+  # it's uninstalled, reinstalls and upgrades included): an older Dew can't safely open data a newer one wrote. A
+  # reinstall or upgrade has already emptied Dew.app by then; removing the empty folder lets a plain install work.
   preflight_steps do
     run "/bin/sh",
-        args:           ["-c", <<~SH, "sh", "{{version}}", "{{token}}"],
+        args:           ["-c", <<~SH, "sh", "{{version}}", "{{token}}", "{{appdir}}/Dew.app"],
           newest=$(/usr/bin/defaults read com.dewbrowser.macos DewHomebrewNewestBuild 2>/dev/null) || exit 0
           build=${1#*,}
           [ "$newest" -gt "$build" ] 2>/dev/null || exit 0
@@ -32,8 +33,11 @@ cask "dew" do
 
           Dew's data on this Mac was last opened by Dew build $newest, newer than build $build in $2.
           An older Dew can't safely open data a newer one wrote, so $2 isn't installed.
+          EOF
+          [ -d "$3" ] && rmdir "$3" 2>/dev/null && echo "The reinstall had already removed Dew.app; your data is kept." >&2
+          cat >&2 <<EOF
 
-          Run brew update and try again once $2 is past build $newest.
+          Run brew update, then brew install --cask computer-agent-labs/tap/$2 once it's past build $newest.
           EOF
           [ "$2" = dew@nightly ] || cat >&2 <<EOF
           Or install Nightly, which is usually ahead:

@@ -100,8 +100,13 @@ brew reinstall --cask $tap/dew 2>&1 | tee "$work/refused"
 check "reinstall refused" grep -q "newer than build ${stable#*,} in dew" "$work/refused"
 check "the refusal offers Nightly" grep -q "brew install --cask computer-agent-labs/tap/dew@nightly" "$work/refused"
 check "the uninstall noted build ${nightly#*,}" test "$(pref DewHomebrewNewestBuild)" = "${nightly#*,}"
-print "after the refusal: app build $(build_of || print none); brew list: $(brew list --cask 2>/dev/null | tr '\n' ' ')"
-brew uninstall --force --cask $tap/dew >/dev/null 2>&1; rm -rf "$app"; defaults delete $domain DewHomebrewNewestBuild 2>/dev/null
+check "no empty Dew.app left behind" test ! -e "$app"
+check "the refusal says the reinstall removed Dew.app" grep -q "already removed Dew.app" "$work/refused"
+print "as if dew had passed the noted build: the note forgotten"
+defaults delete $domain DewHomebrewNewestBuild
+brew install --cask $tap/dew 2>&1 | tail -2
+check "a plain install works after the refusal" test "$(build_of)" = "${stable#*,}"
+brew uninstall --cask $tap/dew >/dev/null; defaults delete $domain DewHomebrewNewestBuild 2>/dev/null
 
 step "2. dew@nightly turns Nightly updates on, once"
 pin dew@nightly $nightly_old $nightly_old_sha
@@ -116,12 +121,20 @@ screencapture -x "$out/nightly-open.png" 2>/dev/null
 osascript -e "tell application id \"$domain\" to quit" 2>/dev/null
 for i in {1..30}; do pgrep -qf "$app/Contents/MacOS/Dew" || break; sleep 1; done
 pkill -f "$app/Contents/MacOS/Dew" 2>/dev/null; launchctl unsetenv DO_NOT_TRACK
-for i in {1..180}; do [[ $(build_of) == ${nightly#*,} ]] && ! pgrep -qf Autoupdate && break; sleep 1; done
+for i in {1..180}; do (( $(build_of) >= ${nightly#*,} )) && ! pgrep -qf Autoupdate && break; sleep 1; done
 sleep 5
 check "still on after Dew opened" test "$(pref DewNightlyUpdates)" = 1
 check "Dew wrote its data" test -d "$data"
-check "Dew updated itself to ${nightly#*,} on quit (Sparkle)" test "$(build_of)" = "${nightly#*,}"
+check "Dew updated itself on quit (Sparkle)" eval '(( $(build_of) >= ${nightly#*,} ))'
 unpin
+if (( $(build_of) > ${nightly#*,} )); then
+  # The beta train moved during this run: Dew is past the cask, which a reinstall must refuse (as in 2b). Take the
+  # cask to Dew's build, as the hourly bump would, so the rest of the run starts from where people would be.
+  print "the beta feed moved on: Dew is build $(build_of), past the cask's ${nightly#*,}"
+  newer=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist"),$(build_of)
+  sum=$(curl -sSfL "https://updates.dewbrowser.com/releases/Dew-${newer%,*}-${newer#*,}.zip" | shasum -a 256 | cut -d' ' -f1)
+  pin dew@nightly $newer $sum; git -C "$tapdir" tag -f base >/dev/null; nightly=$newer
+fi
 print "Caskroom: $(caskroom dew@nightly)"
 brew outdated --cask --greedy --verbose | tee "$work/outdated"
 check "--greedy doesn't list dew@nightly" eval '! grep -q "^dew@nightly" "$work/outdated"'
@@ -151,9 +164,9 @@ pin dew@nightly $nightly_old $nightly_old_sha
 brew reinstall --cask $tap/dew@nightly 2>&1 | tee "$work/refused"
 check "reinstall refused" grep -q "newer than build ${nightly_old#*,} in dew@nightly" "$work/refused"
 check "no Nightly suggestion to a Nightly" eval '! grep -q "install Nightly" "$work/refused"'
-print "after the refusal: app build $(build_of || print none); brew list: $(brew list --cask 2>/dev/null | tr '\n' ' ')"
+check "no empty Dew.app left behind" test ! -e "$app"
 unpin
-brew reinstall --cask $tap/dew@nightly >/dev/null 2>&1 || brew install --cask $tap/dew@nightly >/dev/null 2>&1
+brew install --cask $tap/dew@nightly 2>&1 | tail -2
 check "dew@nightly $nightly installs once the tap catches up" test "$(build_of)" = "${nightly#*,}"
 check "the note is cleared" test "$(pref DewHomebrewNewestBuild)" = unset
 prefs
