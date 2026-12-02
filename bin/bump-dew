@@ -8,13 +8,17 @@ follow its feed or its download eventually stops working. For each cask this scr
 
 1. reads the feed and checks the feed's own EdDSA signature (the `<!-- sparkle-signatures: -->` comment at its end)
    with Dew's update key, the key every Dew checks updates with;
-2. takes the newest item in the signed part of the feed (the highest build number) and refuses one the cask can't
-   describe: another download address, or a newer minimum macOS than the cask's `depends_on macos:`;
-3. downloads that item's zip, checks its length and its EdDSA signature (`sparkle:edSignature`), and computes its
+2. checks the feed's `<!-- dew-feed channel="…" revision="…" -->` line, inside the signed part: the channel must be
+   the one the cask follows, and the revision (which Dew's publisher raises by one with every change to a feed) no
+   older than the one the cask's version came from, so an old signed feed served again is refused;
+3. takes the newest item in the feed (the highest build number) and refuses one the cask can't describe: another
+   download address, or a newer minimum macOS than the cask's `depends_on macos:`. A newest build older than the
+   cask's, in a newer revision, is a pulled build: the feed fell back to the build before it, and so does the cask;
+4. downloads that item's zip, checks its length and its EdDSA signature (`sparkle:edSignature`), and computes its
    SHA-256;
-4. writes the new `version` and `sha256` into the cask, unless `--dry-run`.
+5. writes the new `version`, `sha256` and feed revision into the cask, unless `--dry-run`.
 
-It never moves a cask to an older build, and a cask it refuses doesn't stop the others. Needs Python 3.9+ and
+A cask it refuses (or any error reading its feed) doesn't stop the others. Needs Python 3.9+ and
 OpenSSL 3 (for Ed25519); macOS's own `openssl` is LibreSSL, so on a Mac use Homebrew's (`brew install openssl@3`) or
 point `OPENSSL` at one.
 
@@ -44,6 +48,8 @@ ZIP_URL = "https://updates.dewbrowser.com/releases/Dew-{short}-{build}.zip"
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 # `depends_on macos: :name` (that macOS or newer) to its major version.
 MACOS = {"big_sur": 11, "monterey": 12, "ventura": 13, "sonoma": 14, "sequoia": 15, "tahoe": 26}
+# The cask's note of the feed revision its version came from.
+REVISION_LINE = re.compile(r"^\s*# Feed revision (\d+)\b.*$", re.M)
 CASKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Casks")
 USER_AGENT = "dew-homebrew-tap-bump"
 
@@ -165,7 +171,24 @@ def read_cask(path):
     feed = re.search(r'^\s*livecheck do\n\s*url "([^"]+)"$', text, re.M)
     if not feed or not feed.group(1).startswith(FEED_PREFIX):
         raise Refused(f"{path}'s livecheck url isn't one of Dew's feeds ({FEED_PREFIX}...)")
-    return text, version.group(1), int(version.group(2)), MACOS[macos.group(1)], feed.group(1)
+    revision = REVISION_LINE.search(text)
+    if not revision:
+        raise Refused(f"{path} has no `# Feed revision N` line")
+    return text, version.group(1), int(version.group(2)), MACOS[macos.group(1)], feed.group(1), int(revision.group(1))
+
+
+def feed_channel(url):
+    """The channel a feed address serves: .../stable/appcast.xml is stable."""
+    parts = url.rstrip("/").split("/")
+    return parts[-2] if len(parts) >= 2 else ""
+
+
+def feed_revision(body):
+    """(channel, revision) from the signed part of a feed."""
+    m = re.search(rb'<!-- dew-feed channel="(\w+)" revision="(\d+)" -->', body)
+    if not m:
+        raise Refused("the feed has no dew-feed channel and revision line")
+    return m.group(1).decode(), int(m.group(2))
 
 
 def os_major(v):
@@ -173,20 +196,28 @@ def os_major(v):
 
 
 def bump(ssl, path, dry_run):
-    """Moves one cask to its feed's newest build. Returns its new version, or None when it stays."""
+    """Moves one cask to its feed's newest build. Returns what it did ("0.0.12,12"), or None when it stays."""
     name = os.path.basename(path)
-    text, cask_short, cask_build, cask_os, feed = read_cask(path)
-    log(f"{name}: {cask_short},{cask_build}, following {feed}")
+    text, cask_short, cask_build, cask_os, feed, cask_revision = read_cask(path)
+    log(f"{name}: {cask_short},{cask_build} from feed revision {cask_revision}, following {feed}")
     with tempfile.TemporaryDirectory() as work:
-        item = newest_item(signed_feed(ssl, fetch(feed), work))
+        body = signed_feed(ssl, fetch(feed), work)
+        channel, revision = feed_revision(body)
+        if channel != feed_channel(feed):
+            raise Refused(f"the feed at {feed} says it's the {channel} feed, not {feed_channel(feed)}")
+        if revision < cask_revision:
+            raise Refused(f"the feed is revision {revision}, older than the cask's {cask_revision}: an old feed served again?")
+        item = newest_item(body)
         version = f"{item['short']},{item['build']}"
-        log(f"{name}: the feed's newest is {version} (signed feed checked)")
-        if item["build"] < cask_build:
-            log(f"{name}: the feed's newest build is older than the cask's; leaving it at {cask_short},{cask_build}")
-            return None
+        log(f"{name}: the feed (revision {revision}, signature checked) offers {version}")
         if item["build"] == cask_build:
             log(f"{name}: up to date")
             return None
+        if revision == cask_revision:
+            raise Refused(f"revision {revision} offers {version}, but the cask's {cask_short},{cask_build} came from it")
+        pulled = item["build"] < cask_build
+        if pulled:
+            log(f"{name}: the feed went back from {cask_short},{cask_build} (a pulled build); the cask goes back too")
         expected = ZIP_URL.format(short=item["short"], build=item["build"])
         if item["url"] != expected:
             raise Refused(f"the feed's zip is {item['url']}, not {expected}: update the cask's url and ZIP_URL")
@@ -202,13 +233,15 @@ def bump(ssl, path, dry_run):
         log(f"{name}: zip is {length} bytes, signature checked, sha256 {sha256}")
     new = re.sub(r'^(\s*version ")[^"]*(")$', rf"\g<1>{version}\g<2>", text, count=1, flags=re.M)
     new = re.sub(r'^(\s*sha256 ")[0-9a-f]{64}(")$', rf"\g<1>{sha256}\g<2>", new, count=1, flags=re.M)
+    new = re.sub(r"^(\s*# Feed revision )\d+", rf"\g<1>{revision}", new, count=1, flags=re.M)
+    done = f"{version} (back from {cask_short},{cask_build}, pulled)" if pulled else version
     if dry_run:
-        log(f"{name}: dry run, would move it from {cask_short},{cask_build} to {version}")
+        log(f"{name}: dry run, would move it from {cask_short},{cask_build} to {done}")
         return None
     with open(path, "w") as f:
         f.write(new)
-    log(f"{name}: moved to {version}")
-    return version
+    log(f"{name}: moved to {done}")
+    return done
 
 
 def main():
@@ -228,6 +261,9 @@ def main():
                 moved.append(f"{token} {version}")
         except Refused as e:
             log(f"{token}: refused: {e}")
+            refused.append(token)
+        except Exception as e:  # a malformed feed, say: this cask stays, the others still move
+            log(f"{token}: failed: {type(e).__name__}: {e}")
             refused.append(token)
     output(moved)
     if refused:

@@ -1,4 +1,5 @@
 cask "dew" do
+  # Feed revision 26: the stable feed revision this version came from (bin/bump-dew refuses an older feed)
   version "0.0.195,235"
   sha256 "6b68e983ca6f2ab509a282c0b7667547290cb814a634940b24ad8a37a5cbefde"
 
@@ -19,24 +20,26 @@ cask "dew" do
 
   app "Dew.app"
 
-  # Coming from dew@nightly: refuse a stable build older than the Nightly build that last had Dew's data (dew@nightly
-  # notes it when it's uninstalled), since an older Dew can't safely open data a newer one wrote.
+  # Refuses a build older than the newest one that had Dew's data (either cask notes the installed app's build when
+  # it's uninstalled, reinstalls and upgrades included): an older Dew can't safely open data a newer one wrote.
   preflight_steps do
     run "/bin/sh",
-        args:           ["-c", <<~SH, "sh", "{{version}}"],
-          nightly=$(/usr/bin/defaults read com.dewbrowser.macos DewHomebrewNightlyBuild 2>/dev/null) || exit 0
+        args:           ["-c", <<~SH, "sh", "{{version}}", "{{token}}"],
+          newest=$(/usr/bin/defaults read com.dewbrowser.macos DewHomebrewNewestBuild 2>/dev/null) || exit 0
           build=${1#*,}
-          [ "$nightly" -gt "$build" ] 2>/dev/null || exit 0
+          [ "$newest" -gt "$build" ] 2>/dev/null || exit 0
           cat >&2 <<EOF
 
-          Dew's data on this Mac was last opened by Dew Nightly build $nightly, newer than this stable build $build.
-          An older Dew can't safely open data a newer one wrote, so dew isn't installed.
+          Dew's data on this Mac was last opened by Dew build $newest, newer than build $build in $2.
+          An older Dew can't safely open data a newer one wrote, so $2 isn't installed.
 
-          To keep your data, put Nightly back and move it to stable from inside Dew:
+          Run brew update and try again once $2 is past build $newest.
+          EOF
+          [ "$2" = dew@nightly ] || cat >&2 <<EOF
+          Or install Nightly, which is usually ahead:
             brew install --cask computer-agent-labs/tap/dew@nightly
-          then turn off Settings > General > Nightly updates. Dew stays on build $nightly and updates to stable
-          once stable passes it. Or install dew again after a stable release past build $nightly.
-
+          To move to stable from there, turn off Settings > General > Nightly updates: Dew updates to stable once
+          stable passes the build it has.
           EOF
           exit 1
         SH
@@ -45,7 +48,8 @@ cask "dew" do
         writable_base:  :home
   end
 
-  # Coming from dew@nightly: Nightly updates off, so Dew keeps to stable releases from here.
+  # Coming from dew@nightly: Nightly updates off, so Dew keeps to stable releases from here. The preflight let this
+  # build in, so it's at least the noted one: the note is done with.
   postflight_steps do
     run "/bin/sh",
         args:           ["-c", <<~SH],
@@ -55,7 +59,22 @@ cask "dew" do
             /usr/bin/defaults write $d DewNightlyUpdatesChosen -bool true
             /usr/bin/defaults delete $d DewHomebrewCask
           fi
-          /usr/bin/defaults delete $d DewHomebrewNightlyBuild 2>/dev/null
+          /usr/bin/defaults delete $d DewHomebrewNewestBuild 2>/dev/null
+          exit 0
+        SH
+        writable_paths: ["Library/Preferences/com.dewbrowser.macos.plist"],
+        writable_base:  :home
+  end
+
+  # Notes the installed app's build (Dew may have updated itself past this cask's version), so neither cask puts an
+  # older build over its data.
+  uninstall_preflight_steps do
+    run "/bin/sh",
+        args:           ["-c", <<~SH, "sh", "{{appdir}}/Dew.app/Contents/Info.plist"],
+          d=com.dewbrowser.macos
+          build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$1" 2>/dev/null) || exit 0
+          noted=$(/usr/bin/defaults read $d DewHomebrewNewestBuild 2>/dev/null) || noted=0
+          [ "$build" -gt "$noted" ] 2>/dev/null && /usr/bin/defaults write $d DewHomebrewNewestBuild -int "$build"
           exit 0
         SH
         writable_paths: ["Library/Preferences/com.dewbrowser.macos.plist"],

@@ -38,8 +38,11 @@ brew uninstall dew && brew install computer-agent-labs/tap/dew@nightly
 ```
 
 From Nightly to stable the same way, as long as stable has caught up with the Nightly build that last opened your
-data: an older Dew can't safely open data a newer one wrote, so `dew` refuses to install until then and says how to
-go back to Nightly. Installing `dew` turns Nightly updates off.
+data. Installing `dew` turns Nightly updates off.
+
+Neither cask installs a build older than the one that last opened your data (an older Dew can't safely open data a
+newer one wrote): switching to stable too early, or reinstalling after Dew has updated itself past the cask's version,
+is refused with what to do instead.
 
 `brew uninstall dew` removes the app and keeps your data. `brew uninstall --zap dew` also deletes Dew's data,
 settings and caches. It leaves the Keychain alone (Dew's saved passwords and sign-ins stay there), and the `dew` command
@@ -51,9 +54,11 @@ Each cask points at one release's zip, and Dew deletes old zips some time after 
 builds 14 days after a newer one, stable releases 90 days). So every hour a GitHub Action
 (`.github/workflows/bump-dew.yml`) runs `bin/bump-dew`: for each cask it reads the feed the cask's `livecheck` names
 (stable for `dew`, beta for `dew@nightly`), checks the feed's signature and then the new zip's with Dew's update key
-(the same checks Dew makes before it installs an update), and commits the new version and SHA-256. It never moves a
-cask back to an older release, and it stops with an error, changing nothing, for a release the cask can't describe: a
-zip at another address, or a newer minimum macOS than the cask's.
+(the same checks Dew makes before it installs an update), and commits the new version, SHA-256 and the feed's
+revision. When a build is pulled, its feed falls back to the build before it, and so does the cask, so Homebrew never
+offers a pulled build. It stops with an error, changing nothing in that cask, for a feed of another channel or older
+than the cask's revision (an old feed served again), and for a release the cask can't describe: a zip at another
+address, or a newer minimum macOS than the cask's.
 
 ```sh
 bin/bump-dew --dry-run                    # what it would change; needs OpenSSL 3 (brew install openssl@3)
@@ -61,5 +66,5 @@ python3 -m unittest discover tests        # its checks, against feeds signed wit
 ```
 
 `tests/install-check.zsh` installs, upgrades, opens, uninstalls and zaps `dew` for real; `tests/switch-check.zsh`
-checks Dew updating itself under Homebrew and switching between the casks. They replace Dew in /Applications and delete
+checks Dew updating itself under Homebrew, switching between the casks and the older-build refusals. They replace Dew in /Applications and delete
 its data, so run them only on a throwaway Mac.

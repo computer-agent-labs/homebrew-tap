@@ -13,6 +13,8 @@
 #    brew then has nothing to download. After Nightly updates are turned off in Settings, its reinstall and upgrade
 #    leave them off.
 # 3. The two casks conflict.
+# 1c/2b. Either cask over data a newer build had (Nightly reached on the stable cask, or Dew updated past its cask) is
+#    refused on reinstall.
 # 4. dew over data a newer Nightly build had is refused, with the way back; Nightly back on top of it keeps settings.
 # 5. dew once stable has caught up: installed, Nightly updates off.
 # 6. stable to Nightly: on again. Zap clears the casks' notes with Dew's settings.
@@ -35,7 +37,7 @@ check() { local what=$1; shift; if "$@"; then ok "$what"; else fail "$what"; fi 
 build_of() { /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist" 2>/dev/null }
 pref() { defaults read $domain $1 2>/dev/null || print unset }
 prefs() { print "  DewNightlyUpdates=$(pref DewNightlyUpdates) DewNightlyUpdatesChosen=$(pref DewNightlyUpdatesChosen)" \
-  "DewHomebrewCask=$(pref DewHomebrewCask) DewHomebrewNightlyBuild=$(pref DewHomebrewNightlyBuild)" }
+  "DewHomebrewCask=$(pref DewHomebrewCask) DewHomebrewNewestBuild=$(pref DewHomebrewNewestBuild)" }
 cask_version() { sed -n 's/^  version "\(.*\)"$/\1/p' "$tapdir/Casks/$1.rb" }
 caskroom() { ls "$(brew --caskroom)/$1" 2>/dev/null | grep -v '^\.' | tr '\n' ' ' }
 # Pins a cask in the tapped checkout to an older release, as a commit `unpin` drops.
@@ -88,7 +90,18 @@ check "the app is still build ${stable#*,}" test "$(build_of)" = "${stable#*,}"
 unpin
 prefs
 check "the stable cask set no Nightly setting" test "$(pref DewNightlyUpdates)" = unset
-brew uninstall --cask $tap/dew >/dev/null && ok "uninstall dew" || fail "uninstall dew"
+
+step "1c. Nightly reached on the stable cask: reinstalling dew is refused"
+# What Sparkle does after Nightly updates are turned on in Settings: the app replaced by a newer nightly build.
+curl -sSfL -o "$work/nightly.zip" "https://updates.dewbrowser.com/releases/Dew-${nightly%,*}-${nightly#*,}.zip"
+mkdir "$work/nightly" && ditto -x -k "$work/nightly.zip" "$work/nightly" && rm -rf "$app" && cp -R "$work/nightly/Dew.app" "$app"
+check "the app is now build ${nightly#*,}" test "$(build_of)" = "${nightly#*,}"
+brew reinstall --cask $tap/dew 2>&1 | tee "$work/refused"
+check "reinstall refused" grep -q "newer than build ${stable#*,} in dew" "$work/refused"
+check "the refusal offers Nightly" grep -q "brew install --cask computer-agent-labs/tap/dew@nightly" "$work/refused"
+check "the uninstall noted build ${nightly#*,}" test "$(pref DewHomebrewNewestBuild)" = "${nightly#*,}"
+print "after the refusal: app build $(build_of || print none); brew list: $(brew list --cask 2>/dev/null | tr '\n' ' ')"
+brew uninstall --force --cask $tap/dew >/dev/null 2>&1; rm -rf "$app"; defaults delete $domain DewHomebrewNewestBuild 2>/dev/null
 
 step "2. dew@nightly turns Nightly updates on, once"
 pin dew@nightly $nightly_old $nightly_old_sha
@@ -121,8 +134,10 @@ defaults write $domain DewNightlyUpdates -bool false
 brew reinstall --cask $tap/dew@nightly >/dev/null && ok "reinstall" || fail "reinstall"
 prefs
 check "still off after reinstall" test "$(pref DewNightlyUpdates)" = 0
-# A real upgrade: back to the older build (Dew isn't opened on it), then up again.
+# A real upgrade: back to the older build (Dew isn't opened on it), then up again. The uninstall notes 238 and the
+# casks then refuse 237 (checked in 1c and 2b); this check forgets the note to get there.
 brew uninstall --cask $tap/dew@nightly >/dev/null
+defaults delete $domain DewHomebrewNewestBuild
 pin dew@nightly $nightly_old $nightly_old_sha
 brew install --cask $tap/dew@nightly >/dev/null && ok "install $nightly_old again" || fail "install $nightly_old again"
 unpin
@@ -130,6 +145,19 @@ brew upgrade --cask --greedy $tap/dew@nightly && ok "upgrade to $nightly" || fai
 check "the app is build ${nightly#*,}" test "$(build_of)" = "${nightly#*,}"
 prefs
 check "still off after upgrade" test "$(pref DewNightlyUpdates)" = 0
+
+step "2b. Dew past dew@nightly's cask (Sparkle before the hourly bump): reinstalling it is refused"
+pin dew@nightly $nightly_old $nightly_old_sha
+brew reinstall --cask $tap/dew@nightly 2>&1 | tee "$work/refused"
+check "reinstall refused" grep -q "newer than build ${nightly_old#*,} in dew@nightly" "$work/refused"
+check "no Nightly suggestion to a Nightly" eval '! grep -q "install Nightly" "$work/refused"'
+print "after the refusal: app build $(build_of || print none); brew list: $(brew list --cask 2>/dev/null | tr '\n' ' ')"
+unpin
+brew reinstall --cask $tap/dew@nightly >/dev/null 2>&1 || brew install --cask $tap/dew@nightly >/dev/null 2>&1
+check "dew@nightly $nightly installs once the tap catches up" test "$(build_of)" = "${nightly#*,}"
+check "the note is cleared" test "$(pref DewHomebrewNewestBuild)" = unset
+prefs
+check "Nightly updates still off" test "$(pref DewNightlyUpdates)" = 0
 
 step "3. the casks conflict"
 brew install --cask $tap/dew 2>&1 | tee "$work/conflict"
@@ -139,7 +167,7 @@ check "dew@nightly's app untouched" test "$(build_of)" = "${nightly#*,}"
 step "4. dew over a newer Nightly's data is refused"
 brew uninstall --cask $tap/dew@nightly >/dev/null && ok "uninstall dew@nightly" || fail "uninstall dew@nightly"
 prefs
-check "uninstall noted build ${nightly#*,}" test "$(pref DewHomebrewNightlyBuild)" = "${nightly#*,}"
+check "uninstall noted build ${nightly#*,}" test "$(pref DewHomebrewNewestBuild)" = "${nightly#*,}"
 brew install --cask $tap/dew 2>&1 | tee "$work/refused"
 check "dew refused" eval '! brew list --cask dew >/dev/null 2>&1'
 check "the refusal says why and the way back" grep -q "brew install --cask computer-agent-labs/tap/dew@nightly" "$work/refused"
@@ -153,12 +181,12 @@ step "5. dew once stable has caught up"
 defaults write $domain DewNightlyUpdates -bool true
 brew uninstall --cask $tap/dew@nightly >/dev/null
 print "as if stable had reached the Nightly build: noted build set to ${stable#*,}"
-defaults write $domain DewHomebrewNightlyBuild -int "${stable#*,}"
+defaults write $domain DewHomebrewNewestBuild -int "${stable#*,}"
 brew install --cask $tap/dew && ok "install dew" || fail "install dew"
 prefs
 check "Nightly updates off" test "$(pref DewNightlyUpdates)" = 0
 check "marked as chosen" test "$(pref DewNightlyUpdatesChosen)" = 1
-check "the casks' notes cleared" eval '[[ $(pref DewHomebrewCask) == unset && $(pref DewHomebrewNightlyBuild) == unset ]]'
+check "the casks' notes cleared" eval '[[ $(pref DewHomebrewCask) == unset && $(pref DewHomebrewNewestBuild) == unset ]]'
 brew upgrade --cask --greedy $tap/dew >/dev/null 2>&1; check "dew still installed after an upgrade run" brew list --cask dew
 
 step "6. stable to Nightly, then zap"
@@ -168,7 +196,7 @@ prefs
 check "Nightly updates on again" test "$(pref DewNightlyUpdates)" = 1
 brew uninstall --zap --cask $tap/dew@nightly && ok "uninstall --zap" || fail "uninstall --zap"
 prefs
-check "settings and notes gone" eval '[[ $(pref DewNightlyUpdates) == unset && $(pref DewHomebrewNightlyBuild) == unset ]]'
+check "settings and notes gone" eval '[[ $(pref DewNightlyUpdates) == unset && $(pref DewHomebrewNewestBuild) == unset ]]'
 check "data gone" test ! -e "$data"
 check "Dew.app gone" test ! -e "$app"
 

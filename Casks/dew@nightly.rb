@@ -1,4 +1,5 @@
 cask "dew@nightly" do
+  # Feed revision 95: the beta feed revision this version came from (bin/bump-dew refuses an older feed)
   version "0.0.198,238"
   sha256 "f973462141f1dd361fb0024eaf01d3521ece82e97a06fe217494a98798c148e1"
 
@@ -19,12 +20,42 @@ cask "dew@nightly" do
 
   app "Dew.app"
 
+  # Refuses a build older than the newest one that had Dew's data (either cask notes the installed app's build when
+  # it's uninstalled, reinstalls and upgrades included): an older Dew can't safely open data a newer one wrote.
+  preflight_steps do
+    run "/bin/sh",
+        args:           ["-c", <<~SH, "sh", "{{version}}", "{{token}}"],
+          newest=$(/usr/bin/defaults read com.dewbrowser.macos DewHomebrewNewestBuild 2>/dev/null) || exit 0
+          build=${1#*,}
+          [ "$newest" -gt "$build" ] 2>/dev/null || exit 0
+          cat >&2 <<EOF
+
+          Dew's data on this Mac was last opened by Dew build $newest, newer than build $build in $2.
+          An older Dew can't safely open data a newer one wrote, so $2 isn't installed.
+
+          Run brew update and try again once $2 is past build $newest.
+          EOF
+          [ "$2" = dew@nightly ] || cat >&2 <<EOF
+          Or install Nightly, which is usually ahead:
+            brew install --cask computer-agent-labs/tap/dew@nightly
+          To move to stable from there, turn off Settings > General > Nightly updates: Dew updates to stable once
+          stable passes the build it has.
+          EOF
+          exit 1
+        SH
+        print_stderr:   false,
+        writable_paths: ["Library/Preferences/com.dewbrowser.macos.plist"],
+        writable_base:  :home
+  end
+
   # Nightly updates on when this cask is newly chosen. Its upgrades and reinstalls leave them alone, so turning them
-  # off in Settings sticks: DewHomebrewCask says this cask has already set them.
+  # off in Settings sticks: DewHomebrewCask says this cask has already set them. The preflight let this build in, so
+  # it's at least the noted one: the note is done with.
   postflight_steps do
     run "/bin/sh",
         args:           ["-c", <<~SH, "sh", "{{token}}"],
           d=com.dewbrowser.macos
+          /usr/bin/defaults delete $d DewHomebrewNewestBuild 2>/dev/null
           [ "$(/usr/bin/defaults read $d DewHomebrewCask 2>/dev/null)" = "$1" ] && exit 0
           /usr/bin/defaults write $d DewNightlyUpdates -bool true
           /usr/bin/defaults write $d DewNightlyUpdatesChosen -bool true
@@ -34,15 +65,15 @@ cask "dew@nightly" do
         writable_base:  :home
   end
 
-  # Notes the newest build that had Dew's data (Dew may have updated itself past this cask's version), so the dew
-  # cask can refuse to put an older stable build over it.
+  # Notes the installed app's build (Dew may have updated itself past this cask's version), so neither cask puts an
+  # older build over its data.
   uninstall_preflight_steps do
     run "/bin/sh",
         args:           ["-c", <<~SH, "sh", "{{appdir}}/Dew.app/Contents/Info.plist"],
           d=com.dewbrowser.macos
           build=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$1" 2>/dev/null) || exit 0
-          noted=$(/usr/bin/defaults read $d DewHomebrewNightlyBuild 2>/dev/null) || noted=0
-          [ "$build" -gt "$noted" ] 2>/dev/null && /usr/bin/defaults write $d DewHomebrewNightlyBuild -int "$build"
+          noted=$(/usr/bin/defaults read $d DewHomebrewNewestBuild 2>/dev/null) || noted=0
+          [ "$build" -gt "$noted" ] 2>/dev/null && /usr/bin/defaults write $d DewHomebrewNewestBuild -int "$build"
           exit 0
         SH
         writable_paths: ["Library/Preferences/com.dewbrowser.macos.plist"],

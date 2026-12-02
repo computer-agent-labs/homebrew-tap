@@ -45,6 +45,7 @@ class BumpTests(unittest.TestCase):
         self.nightly = os.path.join(self.dir, "dew@nightly.rb")
         self.set_cask("0.0.10", 10)
         self.set_cask("0.0.10", 10, self.nightly)
+        self.revision = {STABLE: 5, BETA: 5}  # the next revision each fake feed is served at
         self.served = {}
         self.patches = {"PUBLIC_ED_KEY": self.public, "fetch": self.fake_fetch}
         self.saved = {k: getattr(bump, k) for k in self.patches}
@@ -61,9 +62,10 @@ class BumpTests(unittest.TestCase):
         with open(path or self.cask) as f:
             return f.read()
 
-    def set_cask(self, short, build, path=None):
+    def set_cask(self, short, build, path=None, revision=4):
         path = path or self.cask
         text = CASKS[os.path.basename(path)[:-3]]
+        text = bump.re.sub(r"^(\s*# Feed revision )\d+", rf"\g<1>{revision}", text, count=1, flags=bump.re.M)
         text = bump.re.sub(r'^(\s*version ")[^"]*(")$', rf"\g<1>{short},{build}\g<2>", text, count=1, flags=bump.re.M)
         text = bump.re.sub(r'^(\s*sha256 ")[0-9a-f]{64}(")$', rf"\g<1>{'0' * 64}\g<2>", text, count=1, flags=bump.re.M)
         with open(path, "w") as f:
@@ -88,10 +90,18 @@ class BumpTests(unittest.TestCase):
                 f'<enclosure url="{url}" length="{length if length is not None else len(zip_bytes)}" '
                 f'type="application/octet-stream" sparkle:edSignature="{sig}"/></item>')
 
-    def serve_feed(self, items, *, tamper=False, feed=STABLE):
-        body = ('<?xml version="1.0" encoding="utf-8"?>\n<rss version="2.0" '
+    def serve_feed(self, items, *, tamper=False, feed=STABLE, revision=None, channel=None, raw=None):
+        """Serves a signed feed at `feed`, at the next revision unless `revision` says which."""
+        if revision is None:
+            revision = self.revision[feed]
+            self.revision[feed] += 1
+        channel = channel or bump.feed_channel(feed)
+        body = (f'<?xml version="1.0" encoding="utf-8"?>\n<!-- dew-feed channel="{channel}" revision="{revision}" -->\n'
+                '<rss version="2.0" '
                 'xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel><title>Dew</title>'
                 + "".join(items) + "</channel></rss>\n").encode()
+        if raw is not None:
+            body = raw
         sig = self.sign(body)
         if tamper:
             body = body.replace(b"<title>Dew</title>", b"<title>Wed</title>")
@@ -116,8 +126,11 @@ class BumpTests(unittest.TestCase):
             bump.sys.argv = argv
 
     def cask_version(self, path=None):
-        _, short, build, _, _ = bump.read_cask(path or self.cask)
+        _, short, build, _, _, _ = bump.read_cask(path or self.cask)
         return f"{short},{build}"
+
+    def cask_revision(self, path=None):
+        return bump.read_cask(path or self.cask)[5]
 
     # Tests
 
@@ -134,11 +147,54 @@ class BumpTests(unittest.TestCase):
         self.run_bump("--dry-run")
         self.assertEqual(self.read_cask(), before)
 
-    def test_never_goes_back(self):
-        self.set_cask("0.0.20", 20)
-        self.serve_feed([self.release("0.0.12", 12)])
+    def test_records_the_feed_revision_it_moved_at(self):
+        self.serve_feed([self.release("0.0.12", 12)], revision=9)
         self.run_bump()
-        self.assertEqual(self.cask_version(), "0.0.20,20")
+        self.assertEqual(self.cask_revision(), 9)
+
+    def test_follows_a_pulled_build_back(self):
+        # The cask's 0.0.12 was pulled: the feed's next revision falls back to the build before it.
+        self.set_cask("0.0.12", 12, revision=7)
+        self.serve_feed([self.release("0.0.11", 11)], revision=8)
+        out = os.path.join(self.dir, "github-output")
+        os.environ["GITHUB_OUTPUT"] = out
+        self.addCleanup(os.environ.pop, "GITHUB_OUTPUT")
+        self.run_bump()
+        self.assertEqual(self.cask_version(), "0.0.11,11")
+        self.assertEqual(self.cask_revision(), 8)
+        with open(out) as f:
+            self.assertIn("message=dew 0.0.11,11 (back from 0.0.12,12, pulled)\n", f.read())
+
+    def test_up_to_date_leaves_the_cask_as_it_is(self):
+        self.set_cask("0.0.12", 12, revision=7)
+        before = self.read_cask()
+        self.serve_feed([self.release("0.0.12", 12)], revision=9)
+        self.run_bump()
+        self.assertEqual(self.read_cask(), before)
+
+    def test_refuses_an_older_feed_served_again(self):
+        self.set_cask("0.0.12", 12, revision=7)
+        self.assertIn("older than the cask's 7", self.refused([self.release("0.0.11", 11)], revision=6))
+
+    def test_refuses_another_build_at_the_casks_own_revision(self):
+        self.set_cask("0.0.12", 12, revision=7)
+        self.assertIn("came from it", self.refused([self.release("0.0.11", 11)], revision=7))
+
+    def test_refuses_another_channels_feed(self):
+        self.assertIn("it's the beta feed", self.refused([self.release("0.0.12", 12)], channel="beta"))
+
+    def test_refuses_a_feed_without_a_revision(self):
+        body = (b'<?xml version="1.0"?><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">'
+                b'<channel></channel></rss>\n')
+        self.assertIn("no dew-feed", self.refused([], raw=body))
+
+    def test_a_malformed_feed_doesnt_hold_back_the_others(self):
+        self.serve_feed([], raw=b'<!-- dew-feed channel="stable" revision="9" -->\n<rss><channel><item>')
+        self.serve_feed([self.release("0.0.14", 14)], feed=BETA)
+        with self.assertRaises(bump.Refused):
+            self.run_bump(self.nightly)
+        self.assertEqual(self.cask_version(), "0.0.10,10")
+        self.assertEqual(self.cask_version(self.nightly), "0.0.14,14")
 
     def test_skips_channel_items(self):
         item = self.release("0.0.13", 13).replace("<title>", "<sparkle:channel>beta</sparkle:channel><title>")
@@ -175,8 +231,8 @@ class BumpTests(unittest.TestCase):
             bump.bump(self.ssl, self.cask, False)
         self.assertIn("isn't one of Dew's feeds", str(e.exception))
 
-    def refused(self, items, tamper=False):
-        self.serve_feed(items, tamper=tamper)
+    def refused(self, items, tamper=False, **feed):
+        self.serve_feed(items, tamper=tamper, **feed)
         before = self.read_cask()
         with self.assertRaises(bump.Refused) as e:
             bump.bump(self.ssl, self.cask, False)
