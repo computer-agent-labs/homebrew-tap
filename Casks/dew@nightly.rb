@@ -1,7 +1,7 @@
 cask "dew@nightly" do
-  # Feed revision 146: the beta feed revision last read (bin/bump-dew refuses an older feed)
-  version "0.0.249,289"
-  sha256 "3103eaad7f62137af2821ed433ad2c4575f361ea8fb417b6edc90eab0295774a"
+  # Feed revision 147: the beta feed revision last read (bin/bump-dew refuses an older feed)
+  version "0.0.250,290"
+  sha256 "5c75fd4dcd4196ae885f6233a1fe62cbb452e6d09e7787549763f919face6b33"
 
   url "https://updates.dewbrowser.com/releases/Dew-#{version.csv.first}-#{version.csv.second}.zip"
   name "Dew Nightly"
