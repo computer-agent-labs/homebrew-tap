@@ -18,10 +18,14 @@ spec = importlib.util.spec_from_loader("bump_dew", loader)
 bump = importlib.util.module_from_spec(spec)
 loader.exec_module(bump)
 
-CASKS = {}
+# The tests start from each cask as it was before Intel's section (tests/fixtures: Apple silicon's lines only), so they
+# don't change once the real casks have one; test_the_real_casks_* checks Casks/ itself, in whichever layout it has.
+CASKS, FIXTURES = {}, {}
 for token in ("dew", "dew@nightly"):
     with open(os.path.join(HERE, "..", "Casks", f"{token}.rb")) as f:
         CASKS[token] = f.read()
+    with open(os.path.join(HERE, "fixtures", f"{token}.rb")) as f:
+        FIXTURES[token] = f.read()
 STABLE = "https://updates.dewbrowser.com/stable/appcast.xml"
 BETA = "https://updates.dewbrowser.com/beta/appcast.xml"
 INTEL_STABLE = "https://updates.dewbrowser.com/x86_64/stable/appcast.xml"
@@ -65,7 +69,7 @@ class BumpTests(unittest.TestCase):
 
     def set_cask(self, short, build, path=None, revision=4):
         path = path or self.cask
-        text = CASKS[os.path.basename(path)[:-3]]
+        text = FIXTURES[os.path.basename(path)[:-3]]
         text = bump.re.sub(r"^(\s*# Feed revision )\d+", rf"\g<1>{revision}", text, count=1, flags=bump.re.M)
         text = bump.re.sub(r'^(\s*version ")[^"]*(")$', rf"\g<1>{short},{build}\g<2>", text, count=1, flags=bump.re.M)
         text = bump.re.sub(r'^(\s*sha256 ")[0-9a-f]{64}(")$', rf"\g<1>{'0' * 64}\g<2>", text, count=1, flags=bump.re.M)
@@ -368,7 +372,10 @@ class BumpTests(unittest.TestCase):
                 self.assertIn("depends_on arch: :arm64", text)
 
     def test_the_real_casks_take_an_intel_section(self):
-        for token, text in CASKS.items():
+        for token, text in [*FIXTURES.items(), *((f"{t} (Casks/)", c) for t, c in CASKS.items())]:
+            spans = bump.sections(text, token)
+            if spans["intel"] is not None:
+                continue   # already has it: test_the_real_casks_read_in_either_layout
             with self.subTest(cask=token):
                 feed = bump.read_section(text, token, bump.ZIP_SUFFIXES)[2]
                 added = bump.with_intel_section(text, token, bump.intel_feed(feed))
@@ -377,6 +384,18 @@ class BumpTests(unittest.TestCase):
                                  bump.intel_feed(feed))
                 self.assertEqual(bump.read_section(added[slice(*spans["arm"])], token, bump.ZIP_SUFFIXES)[:3],
                                  bump.read_section(text, token, bump.ZIP_SUFFIXES)[:3])
+
+    def test_the_real_casks_read_in_either_layout(self):
+        for token, text in CASKS.items():
+            with self.subTest(cask=token):
+                spans = bump.sections(text, token)
+                feed = bump.read_section(text[slice(*spans["arm"])], token, bump.ZIP_SUFFIXES)[2]
+                if spans["intel"] is None:
+                    self.assertIn(bump.ARM_ONLY, text)
+                else:
+                    self.assertEqual(bump.read_section(text[slice(*spans["intel"])], token, bump.INTEL_SUFFIXES)[2],
+                                     bump.intel_feed(feed))
+                    self.assertNotIn("depends_on arch:", text)
 
 
 if __name__ == "__main__":
