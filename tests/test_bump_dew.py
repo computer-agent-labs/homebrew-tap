@@ -24,6 +24,7 @@ for token in ("dew", "dew@nightly"):
         CASKS[token] = f.read()
 STABLE = "https://updates.dewbrowser.com/stable/appcast.xml"
 BETA = "https://updates.dewbrowser.com/beta/appcast.xml"
+INTEL_STABLE = "https://updates.dewbrowser.com/x86_64/stable/appcast.xml"
 
 
 class BumpTests(unittest.TestCase):
@@ -45,7 +46,7 @@ class BumpTests(unittest.TestCase):
         self.nightly = os.path.join(self.dir, "dew@nightly.rb")
         self.set_cask("0.0.10", 10)
         self.set_cask("0.0.10", 10, self.nightly)
-        self.revision = {STABLE: 5, BETA: 5}  # the next revision each fake feed is served at
+        self.revision = {STABLE: 5, BETA: 5, INTEL_STABLE: 2}  # the next revision each fake feed is served at
         self.served = {}
         self.patches = {"PUBLIC_ED_KEY": self.public, "fetch": self.fake_fetch}
         self.saved = {k: getattr(bump, k) for k in self.patches}
@@ -107,8 +108,10 @@ class BumpTests(unittest.TestCase):
             body = body.replace(b"<title>Dew</title>", b"<title>Wed</title>")
         self.served[feed] = body + f"<!-- sparkle-signatures:\nedSignature: {sig}\nlength: {len(body)}\n-->\n".encode()
 
-    def fake_fetch(self, url, dest=None, attempts=3):
+    def fake_fetch(self, url, dest=None, attempts=3, missing_ok=False):
         if url not in self.served:
+            if missing_ok:
+                return None
             raise bump.Refused(f"couldn't download {url}: 403")
         data = self.served[url]
         if dest is None:
@@ -177,7 +180,7 @@ class BumpTests(unittest.TestCase):
         self.set_cask("0.0.12", 12, revision=7)
         before = self.read_cask()
         self.serve_feed([self.release("0.0.12", 12)], revision=9)
-        self.assertEqual(bump.bump(self.ssl, self.cask, False), "0.0.12,12 (feed revision 9)")
+        self.assertEqual(bump.bump(self.ssl, self.cask, False), ("0.0.12,12 (feed revision 9)", None))
         self.assertEqual(self.cask_revision(), 9)
         self.assertEqual(self.read_cask().replace("revision 9", "revision 7"), before)
         self.assertIn("older than the cask's 9", self.refused([self.release("0.0.13", 13)], revision=8))
@@ -290,6 +293,90 @@ class BumpTests(unittest.TestCase):
         for token, text in CASKS.items():
             with self.subTest(cask=token):
                 self.assertIsNotNone(bump.URL_LINE.search(text))
+
+
+    # Intel's section: added once Intel's feed lists a release, then moved from that feed alone; Apple silicon's lines
+    # move exactly as before, and an Intel problem never holds them.
+
+    def sections(self, text=None):
+        text = text or self.read_cask()
+        spans = bump.sections(text, self.cask)
+        return {chip: (text[a:b] if (a, b) != (0, len(text)) else None) for chip, (a, b) in
+                ((c, span) for c, span in spans.items() if span)}
+
+    def test_no_intel_release_yet_leaves_the_cask_apple_silicon_only(self):
+        for intel in ("missing", "empty"):
+            with self.subTest(intel=intel):
+                self.setUp()
+                if intel == "empty":
+                    self.serve_feed([], feed=INTEL_STABLE)
+                self.serve_feed([self.release("0.0.12", 12)])
+                self.run_bump()
+                text = self.read_cask()
+                self.assertNotIn("on_intel", text)
+                self.assertIn("depends_on arch: :arm64", text)
+                self.assertEqual(self.cask_version(), "0.0.12,12")
+
+    def test_intel_s_section_is_added_lagging_a_version_and_apple_silicon_s_lines_stay_as_they_would_be(self):
+        # Apple silicon's lines with no Intel feed, for comparison.
+        self.serve_feed([self.release("0.0.12", 12, suffix="-arm64")])
+        self.run_bump()
+        alone = self.read_cask()
+        self.set_cask("0.0.10", 10)
+        self.revision[STABLE] = 5
+        # Intel's feed one version behind (Intel skipped 12).
+        self.serve_feed([self.release("0.0.11", 11, suffix="-x86_64")], feed=INTEL_STABLE)
+        self.serve_feed([self.release("0.0.12", 12, suffix="-arm64")])
+        self.run_bump()
+        text = self.read_cask()
+        self.assertNotIn("depends_on arch:", text)
+        arm, intel = self.sections(text)["arm"], self.sections(text)["intel"]
+        self.assertEqual(bump.read_section(arm, self.cask, bump.ZIP_SUFFIXES)[:2], ("0.0.12", 12))
+        self.assertEqual(bump.read_section(intel, self.cask, bump.INTEL_SUFFIXES)[:2], ("0.0.11", 11))
+        self.assertIn("-x86_64.zip", intel)
+        self.assertIn(INTEL_STABLE, intel)
+        self.assertIn(bump.hashlib.sha256(b"zip 0.0.11 11").hexdigest(), intel)
+        # Apple silicon's lines are the ones it would have had alone, moved into on_arm, and nothing else changed.
+        head, livecheck = bump.ARM_HEAD.search(alone), bump.ARM_LIVECHECK.search(alone)
+        self.assertEqual(arm, bump.indent(head.group(0)) + "\n" + bump.indent(livecheck.group(0)[1:]))
+        rest = alone.replace(head.group(0), "").replace(livecheck.group(0), "").replace(bump.ARM_ONLY, "")
+        self.assertEqual(bump.BLOCK.sub("", text).replace("\n\n", "\n"), rest.replace("\n\n", "\n"))
+        # Then each moves from its own feed alone.
+        self.serve_feed([self.release("0.0.13", 13, suffix="-arm64")])
+        self.run_bump()
+        sections = self.sections()
+        self.assertEqual(bump.read_section(sections["arm"], self.cask, bump.ZIP_SUFFIXES)[:2], ("0.0.13", 13))
+        self.assertEqual(bump.read_section(sections["intel"], self.cask, bump.INTEL_SUFFIXES)[:2], ("0.0.11", 11))
+        self.serve_feed([self.release("0.0.13", 13, suffix="-x86_64")], feed=INTEL_STABLE)
+        self.run_bump()
+        self.assertEqual(bump.read_section(self.sections()["intel"], self.cask, bump.INTEL_SUFFIXES)[:2], ("0.0.13", 13))
+
+    def test_an_intel_problem_never_holds_apple_silicon_s_move(self):
+        for problem in ("signature", "address", "channel"):
+            with self.subTest(problem=problem):
+                self.setUp()
+                url = bump.ZIP_URL.format(short="0.0.11", build=11, suffix="-arm64") if problem == "address" else None
+                self.serve_feed([self.release("0.0.11", 11, suffix="-x86_64", url=url,
+                                              sign_zip=problem != "signature")],
+                                feed=INTEL_STABLE, channel="stable" if problem == "channel" else None)
+                self.serve_feed([self.release("0.0.12", 12)])
+                with self.assertRaises(bump.Refused):   # the job fails, so someone hears
+                    self.run_bump()
+                text = self.read_cask()
+                self.assertEqual(self.cask_version(), "0.0.12,12")   # Apple silicon's still moved
+                self.assertNotIn("on_intel", text)
+                self.assertIn("depends_on arch: :arm64", text)
+
+    def test_the_real_casks_take_an_intel_section(self):
+        for token, text in CASKS.items():
+            with self.subTest(cask=token):
+                feed = bump.read_section(text, token, bump.ZIP_SUFFIXES)[2]
+                added = bump.with_intel_section(text, token, bump.intel_feed(feed))
+                spans = bump.sections(added, token)
+                self.assertEqual(bump.read_section(added[slice(*spans["intel"])], token, bump.INTEL_SUFFIXES)[2],
+                                 bump.intel_feed(feed))
+                self.assertEqual(bump.read_section(added[slice(*spans["arm"])], token, bump.ZIP_SUFFIXES)[:3],
+                                 bump.read_section(text, token, bump.ZIP_SUFFIXES)[:3])
 
 
 if __name__ == "__main__":

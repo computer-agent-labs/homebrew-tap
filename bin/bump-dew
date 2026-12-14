@@ -20,6 +20,14 @@ follow its feed or its download eventually stops working. For each cask this scr
 5. writes the new `version`, `sha256`, feed revision and zip name (the `url` line, with or without `-arm64`) into the
    cask, unless `--dry-run`.
 
+Intel Macs follow Intel's own feeds (x86_64/stable, x86_64/beta), which offer each release built for Intel too, as
+Dew-<v>-<b>-x86_64.zip, and can be a version or more behind. While a cask's Intel feed doesn't exist or lists no
+release, the cask stays Apple silicon's alone (`depends_on arch: :arm64`), exactly as before. Once it lists one, the
+script moves Apple silicon's lines unchanged into an `on_arm do` block, adds an `on_intel do` block with Intel's own
+revision, version, sha256, url and livecheck, drops `depends_on arch:`, and from then on moves each block from its own
+feed with the same checks (Intel's feed must say it's the stable_x86_64 or beta_x86_64 one). A refused Intel block
+never holds Apple silicon's move: the cask still gets it, and the run fails so someone hears.
+
 A cask it refuses (or any error reading its feed) doesn't stop the others. Needs Python 3.9+ and
 OpenSSL 3 (for Ed25519); macOS's own `openssl` is LibreSSL, so on a Mac use Homebrew's (`brew install openssl@3`) or
 point `OPENSSL` at one.
@@ -38,6 +46,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -51,7 +60,7 @@ ZIP_URL = "https://updates.dewbrowser.com/releases/Dew-{short}-{build}{suffix}.z
 ZIP_SUFFIXES = ("", "-arm64")
 # The cask's url line, its `-arm64` written by this script to match the feed's zip.
 URL_LINE = re.compile(r'^(\s*url "https://updates\.dewbrowser\.com/releases/Dew-#\{version\.csv\.first\}-'
-                      r'#\{version\.csv\.second\})(-arm64)?(\.zip")$', re.M)
+                      r'#\{version\.csv\.second\})(-arm64|-x86_64)?(\.zip")$', re.M)
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 # `depends_on macos: :name` (that macOS or newer) to its major version.
 MACOS = {"big_sur": 11, "monterey": 12, "ventura": 13, "sonoma": 14, "sequoia": 15, "tahoe": 26}
@@ -82,8 +91,9 @@ def openssl():
     raise Refused("needs OpenSSL 3 for Ed25519 (macOS's openssl is LibreSSL): brew install openssl@3, or set OPENSSL")
 
 
-def fetch(url, dest=None, attempts=3):
-    """The body of `url` (bytes), or, with `dest`, streams it there and returns (length, sha256)."""
+def fetch(url, dest=None, attempts=3, missing_ok=False):
+    """The body of `url` (bytes), or, with `dest`, streams it there and returns (length, sha256). `missing_ok`: None at
+    once for a 403 or 404 (a feed that doesn't exist yet)."""
     for attempt in range(1, attempts + 1):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
@@ -100,6 +110,13 @@ def fetch(url, dest=None, attempts=3):
                         digest.update(chunk)
                         length += len(chunk)
                 return length, digest.hexdigest()
+        except urllib.error.HTTPError as e:
+            if missing_ok and e.code in (403, 404):
+                return None
+            if attempt == attempts:
+                raise Refused(f"couldn't download {url}: {e}")
+            log(f"download failed ({e}), trying again")
+            time.sleep(5 * attempt)
         except Exception as e:  # network errors, 5xx: try again, then give up
             if attempt == attempts:
                 raise Refused(f"couldn't download {url}: {e}")
@@ -166,30 +183,62 @@ def newest_item(body):
     return max(items, key=lambda i: i["build"])
 
 
-def read_cask(path):
-    with open(path) as f:
-        text = f.read()
+# A cask with Intel's own section (once Intel's feed lists a release): `on_arm do` and `on_intel do` blocks, each with
+# its own revision line, version, sha256, url and livecheck; without them, the whole cask is Apple silicon's.
+BLOCK = re.compile(r"^  (on_arm|on_intel) do\n(.*?)^  end\n", re.M | re.S)
+INTEL_SUFFIXES = ("-x86_64",)
+
+
+def sections(text, path):
+    """{"arm": (start, end), "intel": (start, end) or None}: where each chip's lines are in the cask."""
+    blocks = {m.group(1): (m.start(2), m.end(2)) for m in BLOCK.finditer(text)}
+    if not blocks:
+        return {"arm": (0, len(text)), "intel": None}
+    if set(blocks) != {"on_arm", "on_intel"}:
+        raise Refused(f"{path} has an on_arm or on_intel block without the other")
+    return {"arm": blocks["on_arm"], "intel": blocks["on_intel"]}
+
+
+def read_section(text, path, suffixes):
+    """(short, build, feed, revision) of one chip's lines."""
     version = re.search(r'^\s*version "(\d+(?:\.\d+)*),(\d+)"$', text, re.M)
     if not version or not re.search(r'^\s*sha256 "[0-9a-f]{64}"$', text, re.M):
         raise Refused(f"{path} has no `version \"short,build\"` and `sha256` lines to update")
-    macos = re.search(r'depends_on macos: (?:">= )?:(\w+)"?$', text, re.M)
-    if not macos or macos.group(1) not in MACOS:
-        raise Refused(f"{path}'s `depends_on macos:` isn't one this script knows")
     feed = re.search(r'^\s*livecheck do\n\s*url "([^"]+)"$', text, re.M)
     if not feed or not feed.group(1).startswith(FEED_PREFIX):
         raise Refused(f"{path}'s livecheck url isn't one of Dew's feeds ({FEED_PREFIX}...)")
     revision = REVISION_LINE.search(text)
     if not revision:
         raise Refused(f"{path} has no `# Feed revision N` line")
-    if not URL_LINE.search(text):
-        raise Refused(f"{path}'s url line isn't the releases/Dew-<version>-<build>[-arm64].zip one this script writes")
-    return text, version.group(1), int(version.group(2)), MACOS[macos.group(1)], feed.group(1), int(revision.group(1))
+    url = URL_LINE.search(text)
+    if not url or (url.group(2) or "") not in suffixes:
+        raise Refused(f"{path}'s url line isn't the releases/Dew-<version>-<build>.zip one this script writes")
+    return version.group(1), int(version.group(2)), feed.group(1), int(revision.group(1))
+
+
+def read_cask(path):
+    """(text, short, build, macOS major, feed, revision): Apple silicon's lines (the whole cask, or its on_arm block)."""
+    with open(path) as f:
+        text = f.read()
+    macos = re.search(r'depends_on macos: (?:">= )?:(\w+)"?$', text, re.M)
+    if not macos or macos.group(1) not in MACOS:
+        raise Refused(f"{path}'s `depends_on macos:` isn't one this script knows")
+    start, end = sections(text, path)["arm"]
+    short, build, feed, revision = read_section(text[start:end], path, ZIP_SUFFIXES)
+    return text, short, build, MACOS[macos.group(1)], feed, revision
 
 
 def feed_channel(url):
-    """The channel a feed address serves: .../stable/appcast.xml is stable."""
+    """The channel a feed address serves: .../stable/appcast.xml is stable, .../x86_64/stable/appcast.xml stable_x86_64."""
     parts = url.rstrip("/").split("/")
+    if len(parts) >= 3 and parts[-3] == "x86_64":
+        return f"{parts[-2]}_x86_64"
     return parts[-2] if len(parts) >= 2 else ""
+
+
+def intel_feed(feed):
+    """Intel's feed for an Apple silicon one: .../stable/appcast.xml → .../x86_64/stable/appcast.xml."""
+    return FEED_PREFIX + "x86_64/" + feed[len(FEED_PREFIX):]
 
 
 def feed_revision(body):
@@ -204,10 +253,11 @@ def os_major(v):
     return int(v.split(".")[0]) if re.match(r"\d+", v) else 0
 
 
-def bump(ssl, path, dry_run):
-    """Moves one cask to its feed's newest build. Returns what it did ("0.0.12,12"), or None when it stays."""
-    name = os.path.basename(path)
-    text, cask_short, cask_build, cask_os, feed, cask_revision = read_cask(path)
+def bump_section(ssl, text, path, cask_os, suffixes, label):
+    """Moves one chip's lines (`text`) to its feed's newest build: (new text, what it did), or (None, None) when they
+    stay. Refused for anything it can't vouch for."""
+    name = f"{os.path.basename(path)}{label}"
+    cask_short, cask_build, feed, cask_revision = read_section(text, path, suffixes)
     log(f"{name}: {cask_short},{cask_build} from feed revision {cask_revision}, following {feed}")
     with tempfile.TemporaryDirectory() as work:
         body = signed_feed(ssl, fetch(feed), work)
@@ -222,21 +272,21 @@ def bump(ssl, path, dry_run):
         if item["build"] == cask_build:
             if revision == cask_revision:
                 log(f"{name}: up to date")
-                return None
+                return None, None
             # The feed changed without its newest build changing (a build that came and was pulled between two
             # runs, say): note the revision anyway, so the feeds in between can't be served again later.
             log(f"{name}: up to date, at the feed's newer revision {revision}")
             new = re.sub(r"^(\s*# Feed revision )\d+", rf"\g<1>{revision}", text, count=1, flags=re.M)
-            return write(path, new, f"{version} (feed revision {revision})", dry_run)
+            return new, f"{version} (feed revision {revision})"
         if revision == cask_revision:
             raise Refused(f"revision {revision} offers {version}, but the cask's {cask_short},{cask_build} came from it")
         pulled = item["build"] < cask_build
         if pulled:
             log(f"{name}: the feed went back from {cask_short},{cask_build} (a pulled build); the cask goes back too")
-        names = [ZIP_URL.format(short=item["short"], build=item["build"], suffix=s) for s in ZIP_SUFFIXES]
+        names = [ZIP_URL.format(short=item["short"], build=item["build"], suffix=s) for s in suffixes]
         if item["url"] not in names:
             raise Refused(f"the feed's zip is {item['url']}, not {' or '.join(names)}: update the cask's url and ZIP_URL")
-        suffix = ZIP_SUFFIXES[names.index(item["url"])]
+        suffix = suffixes[names.index(item["url"])]
         if os_major(item["min_os"]) > cask_os:
             raise Refused(f"{version} needs macOS {item['min_os']}: update the cask's depends_on macos: and MACOS")
         zip_path = os.path.join(work, "Dew.zip")
@@ -251,8 +301,78 @@ def bump(ssl, path, dry_run):
     new = re.sub(r'^(\s*sha256 ")[0-9a-f]{64}(")$', rf"\g<1>{sha256}\g<2>", new, count=1, flags=re.M)
     new = re.sub(r"^(\s*# Feed revision )\d+", rf"\g<1>{revision}", new, count=1, flags=re.M)
     new = URL_LINE.sub(lambda m: m.group(1) + suffix + m.group(3), new, count=1)
-    done = f"{version} (back from {cask_short},{cask_build}, pulled)" if pulled else version
-    return write(path, new, done, dry_run)
+    return new, (f"{version} (back from {cask_short},{cask_build}, pulled)" if pulled else version)
+
+
+# Today's Apple silicon cask, in the pieces that move into its on_arm block when Intel's section is added.
+ARM_HEAD = re.compile(r'^  # Feed revision .*\n  version ".*"\n  sha256 ".*"\n\n(?:  #.*\n)*  url ".*"\n', re.M)
+ARM_LIVECHECK = re.compile(r'^\n  livecheck do\n(?:    .*\n)+?  end\n', re.M)
+ARM_ONLY = "  depends_on arch: :arm64\n"
+
+
+def indent(text):
+    return "".join("  " + line if line.strip() else line for line in text.splitlines(True))
+
+
+def with_intel_section(text, path, feed):
+    """The cask with Intel's section added, its version still 0.0.0,0 (bump_section moves it): Apple silicon's lines in
+    an on_arm block exactly as they were, Intel's in on_intel following Intel's feed, and no `depends_on arch:`."""
+    head, livecheck = ARM_HEAD.search(text), ARM_LIVECHECK.search(text)
+    if not head or not livecheck or ARM_ONLY not in text:
+        raise Refused(f"can't add Intel's section: {path} isn't laid out as this script expects")
+    channel = feed_channel(feed).replace("_x86_64", "")
+    intel = (f"    # Feed revision 0: the Intel {channel} feed revision last read (bin/bump-dew refuses an older feed)\n"
+             '    version "0.0.0,0"\n'
+             f'    sha256 "{"0" * 64}"\n\n'
+             '    url "https://updates.dewbrowser.com/releases/Dew-#{version.csv.first}-#{version.csv.second}-x86_64.zip"\n\n'
+             "    livecheck do\n"
+             f'      url "{feed}"\n'
+             "      strategy :sparkle\n"
+             "    end\n")
+    blocks = (f"  on_arm do\n{indent(head.group(0))}\n{indent(livecheck.group(0)[1:])}  end\n"
+              f"  on_intel do\n{intel}  end\n\n")
+    out = text[:livecheck.start()] + text[livecheck.end():]
+    out = out.replace(head.group(0), blocks, 1).replace(ARM_ONLY, "", 1)
+    return out
+
+
+def bump(ssl, path, dry_run):
+    """Moves a cask to its feeds' newest builds: Apple silicon's lines, then Intel's (added once Intel's feed lists a
+    release). Returns (what it did or None, why Intel's lines were refused or None): an Intel problem never holds
+    Apple silicon's move."""
+    text, _, _, cask_os, feed, _ = read_cask(path)
+    spans = sections(text, path)
+    done = []
+    start, end = spans["arm"]
+    arm, did = bump_section(ssl, text[start:end], path, cask_os, ZIP_SUFFIXES, "")
+    if arm is not None:
+        text = text[:start] + arm + text[end:]
+        done.append(did)
+    intel_refused = None
+    try:
+        if spans["intel"] is None:
+            # Before Intel's first release its feed doesn't exist or lists nothing: the cask stays as it is.
+            ifeed = intel_feed(feed)
+            body = fetch(ifeed, missing_ok=True)
+            if body is None or b"<item>" not in body:
+                log(f"{os.path.basename(path)}: no Intel release at {ifeed} yet, Apple silicon only")
+            else:
+                added = with_intel_section(text, path, ifeed)
+                start, end = sections(added, path)["intel"]
+                moved, did = bump_section(ssl, added[start:end], path, cask_os, INTEL_SUFFIXES, " (Intel)")
+                text = added[:start] + moved + added[end:]
+                done.append(f"Intel {did} (Intel section added)")
+        else:
+            start, end = spans["intel"]
+            moved, did = bump_section(ssl, text[start:end], path, cask_os, INTEL_SUFFIXES, " (Intel)")
+            if moved is not None:
+                text = text[:start] + moved + text[end:]
+                done.append(f"Intel {did}")
+    except Refused as e:
+        intel_refused = str(e)
+    if not done:
+        return None, intel_refused
+    return write(path, text, ", ".join(done), dry_run), intel_refused
 
 
 def write(path, text, done, dry_run):
@@ -278,9 +398,12 @@ def main():
     for path in paths:
         token = os.path.basename(path)[:-3]
         try:
-            version = bump(ssl, path, args.dry_run)
+            version, intel_refused = bump(ssl, path, args.dry_run)
             if version:
                 moved.append(f"{token} {version}")
+            if intel_refused:
+                log(f"{token}: Intel's section refused (Apple silicon's still moved): {intel_refused}")
+                refused.append(f"{token} (Intel)")
         except Refused as e:
             log(f"{token}: refused: {e}")
             refused.append(token)
