@@ -12,7 +12,7 @@ Or Dew Nightly, a new build every few hours with the newest changes first:
 brew install computer-agent-labs/tap/dew@nightly
 ```
 
-Dew needs macOS 15 or later on Apple silicon.
+Dew needs macOS 15 or later.
 
 ## Updates
 
@@ -50,12 +50,13 @@ and the agent setup that `dew connect` adds to your coding tools.
 
 ## How the casks stay current
 
-Each cask points at one release's zip, and Dew deletes old zips some time after they leave its update feeds (beta
+Each cask points at one release's zip for each kind of Mac (its `on_arm` and `on_intel` sections), and Dew deletes old zips some time after they leave its update feeds (beta
 builds 14 days after a newer one, stable releases 90 days). So a GitHub Action (`.github/workflows/bump.yml`) runs
 `bin/bump-dew`. Dew's release boss starts it a couple of minutes after each change to the beta or stable feed, once the
 boss has its token for this repository; it also has an hourly schedule (40 past) as a backup, which GitHub hasn't run
 reliably, and it can be started by hand (Actions, Bump Dew, Run workflow). For each cask, the script reads the feed the cask's `livecheck` names
-(stable for `dew`, beta for `dew@nightly`), checks the feed's signature and then the new zip's with Dew's update key
+(stable for `dew`, beta for `dew@nightly`; Intel Macs' own `x86_64/stable` and `x86_64/beta` for each `on_intel`
+section, which it added the first time Intel's feed listed a release), checks the feed's signature and then the new zip's with Dew's update key
 (the same checks Dew makes before it installs an update), and commits the new version, SHA-256 and the feed's
 revision (a newer revision alone too, when the feed changed without its newest build changing). When a build is pulled, its feed falls back to the build before it, and so does the cask, so Homebrew never
 offers a pulled build. It stops with an error, changing nothing in that cask, for a feed of another channel or older
