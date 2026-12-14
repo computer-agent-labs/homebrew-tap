@@ -1,22 +1,36 @@
 cask "dew" do
-  # Feed revision 39: the stable feed revision last read (bin/bump-dew refuses an older feed)
-  version "0.0.267,311"
-  sha256 "723156d59eafb8c51044056c1421dd6c2225119324a8e5e02fbc8cab2842f3ea"
+  on_arm do
+    # Feed revision 40: the stable feed revision last read (bin/bump-dew refuses an older feed)
+    version "0.0.277,324"
+    sha256 "30f17b1d502d141aed53580634bb5d506be9ef636d39f0b007b54d8f83ecd040"
 
-  # bin/bump-dew writes this line with the feed's zip: -arm64 at the end for a release also built for Intel.
-  url "https://updates.dewbrowser.com/releases/Dew-#{version.csv.first}-#{version.csv.second}.zip"
+    # bin/bump-dew writes this line with the feed's zip: -arm64 at the end for a release also built for Intel.
+    url "https://updates.dewbrowser.com/releases/Dew-#{version.csv.first}-#{version.csv.second}-arm64.zip"
+
+    livecheck do
+      url "https://updates.dewbrowser.com/stable/appcast.xml"
+      strategy :sparkle
+    end
+  end
+  on_intel do
+    # Feed revision 1: the Intel stable feed revision last read (bin/bump-dew refuses an older feed)
+    version "0.0.277,324"
+    sha256 "6c638d5426fe54ce1931cd87c783788493735dffdc1a820facc64e3ce842fa41"
+
+    url "https://updates.dewbrowser.com/releases/Dew-#{version.csv.first}-#{version.csv.second}-x86_64.zip"
+
+    livecheck do
+      url "https://updates.dewbrowser.com/x86_64/stable/appcast.xml"
+      strategy :sparkle
+    end
+  end
+
   name "Dew"
   desc "Calm browser where agents take care of your work"
   homepage "https://dewbrowser.com/"
 
-  livecheck do
-    url "https://updates.dewbrowser.com/stable/appcast.xml"
-    strategy :sparkle
-  end
-
   auto_updates true
   conflicts_with cask: "dew@nightly"
-  depends_on arch: :arm64
   depends_on macos: :sequoia
 
   app "Dew.app"
