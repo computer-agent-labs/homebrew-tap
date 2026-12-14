@@ -79,9 +79,9 @@ class BumpTests(unittest.TestCase):
                              check=True, capture_output=True).stdout
         return base64.b64encode(sig).decode()
 
-    def release(self, short, build, *, zip_bytes=None, min_os="15.0", url=None, sign_zip=True, length=None):
+    def release(self, short, build, *, zip_bytes=None, min_os="15.0", url=None, sign_zip=True, length=None, suffix=""):
         zip_bytes = zip_bytes if zip_bytes is not None else f"zip {short} {build}".encode()
-        url = url or bump.ZIP_URL.format(short=short, build=build)
+        url = url or bump.ZIP_URL.format(short=short, build=build, suffix=suffix)
         self.served[url] = zip_bytes
         sig = self.sign(zip_bytes) if sign_zip else self.sign(b"something else")
         return (f'<item><title>{short}</title><sparkle:version>{build}</sparkle:version>'
@@ -138,7 +138,7 @@ class BumpTests(unittest.TestCase):
         self.serve_feed([self.release("0.0.11", 11), self.release("0.0.12", 12)])
         self.run_bump()
         self.assertEqual(self.cask_version(), "0.0.12,12")
-        sha = bump.hashlib.sha256(self.served[bump.ZIP_URL.format(short="0.0.12", build=12)]).hexdigest()
+        sha = bump.hashlib.sha256(self.served[bump.ZIP_URL.format(short="0.0.12", build=12, suffix="")]).hexdigest()
         self.assertIn(f'sha256 "{sha}"', self.read_cask())
 
     def test_dry_run_leaves_the_cask(self):
@@ -267,8 +267,29 @@ class BumpTests(unittest.TestCase):
         self.assertIn("needs macOS 26.0", self.refused([self.release("0.0.12", 12, min_os="26.0")]))
 
     def test_refuses_another_download_address(self):
-        url = "https://example.com/Dew.zip"
-        self.assertIn("update the cask's url", self.refused([self.release("0.0.12", 12, url=url)]))
+        for url in ("https://example.com/Dew.zip", bump.ZIP_URL.format(short="0.0.12", build=12, suffix="-x86_64")):
+            with self.subTest(url=url):
+                self.assertIn("update the cask's url", self.refused([self.release("0.0.12", 12, url=url)]))
+
+    def test_an_arm64_zip_moves_the_cask_and_its_url_and_a_plain_one_moves_it_back(self):
+        for short, build, suffix in (("0.0.12", 12, "-arm64"), ("0.0.13", 13, ""), ("0.0.14", 14, "-arm64")):
+            with self.subTest(suffix=suffix):
+                self.serve_feed([self.release(short, build, suffix=suffix)])
+                self.run_bump()
+                text = self.read_cask()
+                self.assertEqual(self.cask_version(), f"{short},{build}")
+                url = bump.URL_LINE.search(text)
+                self.assertEqual(url.group(2) or "", suffix)
+                # The address Homebrew builds from the url line and the version is the feed's zip.
+                built = (url.group(1) + (url.group(2) or "") + ".zip").split('url "', 1)[1]
+                built = built.replace("#{version.csv.first}", short).replace("#{version.csv.second}", str(build))
+                self.assertEqual(built, bump.ZIP_URL.format(short=short, build=build, suffix=suffix))
+                self.assertIn(bump.hashlib.sha256(f"zip {short} {build}".encode()).hexdigest(), text)
+
+    def test_the_real_casks_url_lines_are_the_ones_it_writes(self):
+        for token, text in CASKS.items():
+            with self.subTest(cask=token):
+                self.assertIsNotNone(bump.URL_LINE.search(text))
 
 
 if __name__ == "__main__":

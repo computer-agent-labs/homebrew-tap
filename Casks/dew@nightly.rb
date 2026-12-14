@@ -3,6 +3,7 @@ cask "dew@nightly" do
   version "0.0.275,320"
   sha256 "b4ca0b76e33d16c0392c698cbe3474c4cb10ddc7e85b093da8e0c5aacaee233c"
 
+  # bin/bump-dew writes this line with the feed's zip: -arm64 at the end for a release also built for Intel.
   url "https://updates.dewbrowser.com/releases/Dew-#{version.csv.first}-#{version.csv.second}.zip"
   name "Dew Nightly"
   desc "Nightly builds of the calm browser where agents take care of your work"

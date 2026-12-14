@@ -12,11 +12,13 @@ follow its feed or its download eventually stops working. For each cask this scr
    the one the cask follows, and the revision (which Dew's publisher raises by one with every change to a feed) no
    older than the one the cask's version came from, so an old signed feed served again is refused;
 3. takes the newest item in the feed (the highest build number) and refuses one the cask can't describe: another
-   download address, or a newer minimum macOS than the cask's `depends_on macos:`. A newest build older than the
+   download address (Dew-<v>-<b>.zip, or Dew-<v>-<b>-arm64.zip: the Apple silicon copy of a release that is also built
+   for Intel), or a newer minimum macOS than the cask's `depends_on macos:`. A newest build older than the
    cask's, in a newer revision, is a pulled build: the feed fell back to the build before it, and so does the cask;
 4. downloads that item's zip, checks its length and its EdDSA signature (`sparkle:edSignature`), and computes its
    SHA-256;
-5. writes the new `version`, `sha256` and feed revision into the cask, unless `--dry-run`.
+5. writes the new `version`, `sha256`, feed revision and zip name (the `url` line, with or without `-arm64`) into the
+   cask, unless `--dry-run`.
 
 A cask it refuses (or any error reading its feed) doesn't stop the others. Needs Python 3.9+ and
 OpenSSL 3 (for Ed25519); macOS's own `openssl` is LibreSSL, so on a Mac use Homebrew's (`brew install openssl@3`) or
@@ -43,8 +45,13 @@ import xml.etree.ElementTree as ET
 FEED_PREFIX = "https://updates.dewbrowser.com/"
 # Dew's update key (`SUPublicEDKey` in Dew.app's Info.plist): an Ed25519 public key, base64.
 PUBLIC_ED_KEY = "BKLYdqbT2+pkxS/y0BpgTDq4SES3wuwA+DqSfsbmKo4="
-# The zip a version names; the cask's url line builds the same address from `version.csv`.
-ZIP_URL = "https://updates.dewbrowser.com/releases/Dew-{short}-{build}.zip"
+# The zip a version names; the cask's url line builds the same address from `version.csv`. A release built for Intel
+# too offers its Apple silicon copy in the feeds, named with `-arm64`: the cask's url line then ends the same way.
+ZIP_URL = "https://updates.dewbrowser.com/releases/Dew-{short}-{build}{suffix}.zip"
+ZIP_SUFFIXES = ("", "-arm64")
+# The cask's url line, its `-arm64` written by this script to match the feed's zip.
+URL_LINE = re.compile(r'^(\s*url "https://updates\.dewbrowser\.com/releases/Dew-#\{version\.csv\.first\}-'
+                      r'#\{version\.csv\.second\})(-arm64)?(\.zip")$', re.M)
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 # `depends_on macos: :name` (that macOS or newer) to its major version.
 MACOS = {"big_sur": 11, "monterey": 12, "ventura": 13, "sonoma": 14, "sequoia": 15, "tahoe": 26}
@@ -174,6 +181,8 @@ def read_cask(path):
     revision = REVISION_LINE.search(text)
     if not revision:
         raise Refused(f"{path} has no `# Feed revision N` line")
+    if not URL_LINE.search(text):
+        raise Refused(f"{path}'s url line isn't the releases/Dew-<version>-<build>[-arm64].zip one this script writes")
     return text, version.group(1), int(version.group(2)), MACOS[macos.group(1)], feed.group(1), int(revision.group(1))
 
 
@@ -224,9 +233,10 @@ def bump(ssl, path, dry_run):
         pulled = item["build"] < cask_build
         if pulled:
             log(f"{name}: the feed went back from {cask_short},{cask_build} (a pulled build); the cask goes back too")
-        expected = ZIP_URL.format(short=item["short"], build=item["build"])
-        if item["url"] != expected:
-            raise Refused(f"the feed's zip is {item['url']}, not {expected}: update the cask's url and ZIP_URL")
+        names = [ZIP_URL.format(short=item["short"], build=item["build"], suffix=s) for s in ZIP_SUFFIXES]
+        if item["url"] not in names:
+            raise Refused(f"the feed's zip is {item['url']}, not {' or '.join(names)}: update the cask's url and ZIP_URL")
+        suffix = ZIP_SUFFIXES[names.index(item["url"])]
         if os_major(item["min_os"]) > cask_os:
             raise Refused(f"{version} needs macOS {item['min_os']}: update the cask's depends_on macos: and MACOS")
         zip_path = os.path.join(work, "Dew.zip")
@@ -240,6 +250,7 @@ def bump(ssl, path, dry_run):
     new = re.sub(r'^(\s*version ")[^"]*(")$', rf"\g<1>{version}\g<2>", text, count=1, flags=re.M)
     new = re.sub(r'^(\s*sha256 ")[0-9a-f]{64}(")$', rf"\g<1>{sha256}\g<2>", new, count=1, flags=re.M)
     new = re.sub(r"^(\s*# Feed revision )\d+", rf"\g<1>{revision}", new, count=1, flags=re.M)
+    new = URL_LINE.sub(lambda m: m.group(1) + suffix + m.group(3), new, count=1)
     done = f"{version} (back from {cask_short},{cask_build}, pulled)" if pulled else version
     return write(path, new, done, dry_run)
 
