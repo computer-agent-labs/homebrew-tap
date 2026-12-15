@@ -1,8 +1,8 @@
 cask "dew@nightly" do
   on_arm do
-    # Feed revision 176: the beta feed revision last read (bin/bump-dew refuses an older feed)
-    version "0.0.279,326"
-    sha256 "90c1e4aa97943e76f64b2611c353ff6f53b6c35e19792e35cc71ac2dd74cbc12"
+    # Feed revision 177: the beta feed revision last read (bin/bump-dew refuses an older feed)
+    version "0.0.280,327"
+    sha256 "a31ef885a53c9390e9c788c1a516946d0360697efb4c06d44bcdb82f77d71419"
 
     # bin/bump-dew writes this line with the feed's zip: -arm64 at the end for a release also built for Intel.
     url "https://updates.dewbrowser.com/releases/Dew-#{version.csv.first}-#{version.csv.second}-arm64.zip"
@@ -13,9 +13,9 @@ cask "dew@nightly" do
     end
   end
   on_intel do
-    # Feed revision 3: the Intel beta feed revision last read (bin/bump-dew refuses an older feed)
-    version "0.0.279,326"
-    sha256 "b87545d0b7a0e76c8f3676bb35e78ea0b6cedb2b72aa1c0f6aa95aa0c81b0768"
+    # Feed revision 4: the Intel beta feed revision last read (bin/bump-dew refuses an older feed)
+    version "0.0.280,327"
+    sha256 "68257b9de197aba7e5f92208698c4a9abf6e494bf1f4dc9c03f235bec25606d5"
 
     url "https://updates.dewbrowser.com/releases/Dew-#{version.csv.first}-#{version.csv.second}-x86_64.zip"
 
